@@ -1324,25 +1324,36 @@ squeezed, at no cost in read throughput here.
 
 ## 11. The series as it stands, commit by commit
 
-PR #73273 as of 4 November 2026: eight commits above the `FADVISE_DONTNEED`
-patches (§3.1) and the `maybe_unpin` fix (§10.2). §3 was the design, §10
-the review; this is the code, in short. The ghost list of §10.5 is in.
+PR #73273 as of 3 December 2026 (head `fd5095dc642`): twelve commits. §3
+was the design, §10 the review; this is the code, in short.
 
 | # | Commit | What it is |
 |---|---|---|
-| 1 | `os/bluestore: admit an onode to the cache on its second use` | onode probation (§11.2) |
-| 2 | `test/objectstore: unit tests for onode cache admission` | 12 tests (§11.5) |
-| 3 | `kv/rocksdb_cache: factor EvictEntry() and LRU_InsertAfter() out` | refactor + stat fix (§11.3) |
-| 4 | `kv/rocksdb_cache: put new blocks on probation before the LRU` | block probation (§11.3) |
-| 5 | `test/objectstore: unit tests for binned LRU cache probation` | 16 tests, the cache's first (§11.5) |
-| 6 | `os/bluestore: admit a re-missed onode back to the LRU` | ghost list (§11.4) |
-| 7 | `test/objectstore: unit tests for the onode cache ghost list` | 5 tests (§11.5) |
-| 8 | `doc/rados: describe BlueStore cache admission` | docs, release note (§11.6) |
+| 1 | `osd: read recovery push data with FADVISE_DONTNEED` | recovery reads (§3.1) |
+| 2 | `osd: read EC recovery data with FADVISE_DONTNEED` | the same for EC pools (§3.1) |
+| 3 | `os/bluestore: drop the level argument of OnodeCacheShard::_add()` | preparation, no change in behaviour |
+| 4 | `os/bluestore: factor _touch() out of LruOnodeCacheShard::maybe_unpin()` | preparation, no change in behaviour |
+| 5 | `os/bluestore: admit an onode to the cache on its second use` | **onode probation** (§11.2) |
+| 6 | `test/objectstore: unit tests for onode cache admission` | 12 tests (§11.5) |
+| 7 | `kv/rocksdb_cache: factor EvictEntry() and LRU_InsertAfter() out` | refactor + stat fix (§11.3) |
+| 8 | `kv/rocksdb_cache: put new blocks on probation before the LRU` | **block probation** (§11.3) |
+| 9 | `test/objectstore: unit tests for binned LRU cache probation` | 16 tests, the cache's first (§11.5) |
+| 10 | `os/bluestore: admit a re-missed onode back to the LRU` | **ghost list** (§11.4) |
+| 11 | `test/objectstore: unit tests for the onode cache ghost list` | 5 tests (§11.5) |
+| 12 | `doc/rados: describe BlueStore cache admission` | docs, release note (§11.6) |
 
-One picture. Both caches get a waiting room, *probation*, in front of the
+Two things changed since the review of §10:
+
+- The `maybe_unpin` fix (§10.2) left the series. It is
+  [PR #73664](https://github.com/ceph/ceph/pull/73664), merged on
+  24 November 2026.
+- Commits 3 and 4 are new. They only move code, so that commit 5 changes one
+  function, `_touch()`.
+
+**One picture.** Both caches get a waiting room, *probation*, in front of the
 main list. Nothing enters the main list by being used once. The onode cache
 also remembers what it evicted from the main list, so a squeezed-out hot
-onode comes straight back:
+onode comes straight back.
 
 ```
  an op (client read, scrub, backfill, RGW write) looks an object up
@@ -1361,7 +1372,7 @@ onode comes straight back:
  └────────────────────────────────────────────────────────────────────────┘
                          │ an onode miss is one RocksDB get
                          ▼
- ┌─ RocksDB block cache (binned_lru, one per column family) ─────────────┐
+ ┌─ RocksDB block cache (binned_lru; BlueStore has two, see §11.3) ──────┐
  │                                                                        │
  │  block read from disk ──► reader lets go ──► PROBATION (list tail)     │
  │                                                  │ used in two         │
@@ -1377,13 +1388,11 @@ onode comes straight back:
 4.7 GiB in RGW 4 KiB PUTs, and almost nothing it cached was used again
 (§1, §2). Three things add up:
 
-- Every onode loaded and every block read goes to the *front* of its
-  cache. A plain LRU cannot tell a scan's object from a hot one when it
-  comes in; it learns only by evicting.
-- The tuner budgets by recency (the age bins). A scan puts everything in the
-  newest bins, so the tuner hands it the whole budget (§2.1).
-- A cached onode costs twice what the tuner counts (§2.2), and the freed
-  heap stays in tcmalloc's lists (§2.4).
+| Cause | Detail |
+|---|---|
+| Everything enters at the front | A plain LRU cannot tell a scan's object from a hot one when it comes in; it learns only by evicting. |
+| The tuner budgets by recency | A scan puts everything in the newest age bins, so the tuner hands it the whole budget (§2.1). |
+| The real cost is higher | A cached onode costs twice what the tuner counts (§2.2), and the freed heap stays in tcmalloc's lists (§2.4). |
 
 ```
  plain LRU, a scan over many objects:
@@ -1401,10 +1410,10 @@ The hosts this is for carry hot sets of millions of objects beside their
 scrubs and backfills (§10). The constraints: no new per-workload tuning, the
 tuner untouched, the scan not slowed, and the client not slowed.
 
-**The idea.** Admit on proof of reuse, not on arrival. The only thing that
-separates a scan's object from a hot one is a second use *later*, so make
-every newcomer wait in a bounded queue and let only that in. This is 2Q
-(§11.4), the simplest of the scan-resistant designs, with Ceph's age bins
+**The idea: admit on proof of reuse, not on arrival.** The only thing that
+separates a scan's object from a hot one is a second use *later*. So every
+newcomer waits in a bounded queue, and only a later use lets it in. This is
+2Q (§11.4), the simplest of the scan-resistant designs, with Ceph's age bins
 as its clock.
 
 **Why "two later bins" is the right test.** The patterns Ceph has:
@@ -1417,29 +1426,37 @@ as its clock.
 | a block that straddles two scrub chunks (8 onodes per block, 15 objects per chunk) | two bins | one later use |
 | a hot object | three or more bins within seconds | two later uses |
 
-One later use is what every scan produces; it is noise. Two, in different
-seconds, is signal, and a hot object earns it within seconds anyway. The
-first version used one later use and let scrub refill the block cache to
-1.15 GiB (§3.3).
+- **One later use is noise.** Every scan produces it.
+- **Two later uses, in different seconds, is signal.** A hot object earns it
+  within seconds anyway.
+- The first version used one later use, and scrub refilled the block cache
+  to 1.15 GiB (§3.3).
 
 **Why it holds up.** Each way the idea could fail has one guard:
 
 | Could go wrong | Guard |
 |---|---|
-| A fast scan flushes a newcomer before its second use | probation keeps at least the last four bins of arrivals, and 1024 per shard (a backfill's scan batch) |
-| The scan's residue is protected over the hot set (§10) | arrivals are counted in their own ring, not the age bins; over budget the promoted onodes come first |
-| A stale LRU keeps a shifted working set out | half of probation's share is reserved for newcomers |
+| A fast scan flushes a newcomer before its second use | under budget, probation keeps at least the last four bins of arrivals, and 1024 per shard (two backfill scan batches) |
+| The scan's residue is protected over the hot set (§10) | arrivals are counted in their own ring, not the age bins; over budget the promoted onodes come first, and probation keeps only what they leave |
+| A stale LRU keeps a shifted working set out | half of probation's share is reserved for newcomers, over budget too |
 | A hot set larger than the budget churns through probation (§10.5) | the ghost list sends a re-missed onode straight back to the LRU, as a plain LRU would |
 | The tuner grows the cache for probation anyway | block probation is not binned, so the tuner ranks it last; onode probation is trimmed first, under budget too |
 | Nothing is ever promoted (no bin rotation) | admission is off unless the mempool thread rotates the bins |
-| An operator wants the old behaviour | ratio 0 is the old code path, line for line |
+| An operator wants the old behaviour | ratio 0 gives one list again: every onode and block is admitted on its first use |
 
-**What it bought.** Measured A/B on the same host, each workload on a new
-cluster (§10.4): deep scrub peak 4.31 → 1.29 GiB, RGW PUT 4 KiB 4.60 →
-2.09, recovery source 4.07 → 2.60, with scrub time, recovery time and
-client throughput inside the run-to-run spread. Where there is no scan (RBD,
-RGW GET) nothing changes, which is the point: the hot set is never the
-thing evicted to make room for read-once data.
+**What it bought.** A/B on the same host, each workload on a new cluster
+(§10.4):
+
+| Workload | Peak before | Peak after |
+|---|---:|---:|
+| deep scrub | 4.31 GiB | 1.29 GiB |
+| RGW PUT 4 KiB | 4.60 GiB | 2.09 GiB |
+| recovery source | 4.07 GiB | 2.60 GiB |
+
+- Scrub time, recovery time and client throughput stayed inside the
+  run-to-run spread.
+- Where there is no scan (RBD, RGW GET) nothing changes. That is the point:
+  the hot set is never the thing evicted to make room for read-once data.
 
 **The words.**
 
@@ -1457,10 +1474,10 @@ thing evicted to make room for read-once data.
 | **2Q** | Johnson and Shasha, 1994: a FIFO for newcomers (*A1in*), a ghost list (*A1out*), an LRU for proven entries (*Am*). This series is 2Q with the age bins as the reuse clock. |
 | **binned_lru, block, handle** | Ceph's RocksDB block cache, same age bins. A block is ~4 KiB of a table file (about eight onodes). RocksDB hands a block to a reader through a handle; the block is in the list only while no reader holds it. |
 
-### 11.2 Commit 1: used in two later bins, or not cached for good
+### 11.2 Commit 5: used in two later bins, or not cached for good
 
-The rule: an onode enters probation when its first use ends, and is promoted
-only after uses in two *different later* bins.
+**The rule:** an onode enters probation when its first use ends, and is
+promoted only after uses in two *different later* bins.
 
 ```
  age bin (1 s each):   bin 0        bin 1        bin 2        bin 3
@@ -1471,7 +1488,7 @@ only after uses in two *different later* bins.
  a hot object          r            r           r               two later uses: promoted
 ```
 
-What an onode goes through, and the three new flags on `Onode`:
+What an onode goes through:
 
 ```
                         load (miss) or create, pinned by the op
@@ -1489,20 +1506,24 @@ What an onode goes through, and the three new flags on `Onode`:
         out; key remembered                           out; nothing remembered
 ```
 
+The three new flags on `Onode`:
+
 | Flag | Meaning |
 |---|---|
 | `cache_promoted` | in the main LRU |
 | `cache_later_hit` | on probation, used once in a later bin already |
 | `cache_popped` | a trim unlinked it while pinned; it returns to its list when the op lets go, not as a new arrival |
 
-`_touch()` runs when a use ends:
+**`_touch()`** runs when a use ends:
 
-- Promoted: move to the LRU's front, as before.
-- On probation, same bin as the stamp: nothing. It keeps its FIFO place.
-- On probation, first later bin: set `cache_later_hit`, re-stamp. Still in place.
-- On probation, second later bin: unlink, link to the LRU's front.
+| State of the onode | What `_touch()` does |
+|---|---|
+| promoted | moves it to the LRU's front, as before |
+| on probation, same bin as its stamp | nothing; it keeps its FIFO place |
+| on probation, first later bin | sets `cache_later_hit`, re-stamps; still in place |
+| on probation, second later bin | unlinks it and links it to the LRU's front |
 
-How big probation may be:
+**How big probation may be:**
 
 ```
  pmax = max( floor,                        bluestore_onode_cache_probation_floor, 1024
@@ -1510,16 +1531,18 @@ How big probation may be:
              arrivals in the last 4 bins ) a ring of 4 counters, probation_arrivals
 ```
 
-- The floor holds one backfill scan: `osd_backfill_scan_max` (512) objects of
-  one PG, read into one shard, pushed over the next seconds.
-- The arrivals term gives every onode a few seconds however fast a scan runs
-  and however small the shard is.
-- Arrivals are counted in the shard's own ring, rotated by a `shift_bins()`
-  override (now virtual). §10 showed the age bins would count the hot set's
-  touches too. The age bins are unchanged; the tuner budgets for probation.
+| Term | Why |
+|---|---|
+| floor | Holds a backfill scan: `osd_backfill_scan_max` (512) objects of one PG, read into one shard, pushed over the next seconds. |
+| arrivals | While the shard is under budget, gives every onode a few seconds however fast a scan runs and however small the shard is. |
 
-Who goes first when there is too much (`_trim_to()`, ten steps per new onode
-and ten more every 50 ms from the mempool thread):
+Arrivals are counted in the shard's own ring, rotated by a `shift_bins()`
+override (now virtual). §10 showed the age bins would count the hot set's
+touches too. The age bins are unchanged; the tuner budgets for probation.
+
+**Who goes first when there is too much** (`_trim_to()`, at most
+`bluestore_cache_meta_evict_limit` (10) steps per new onode, and as many
+again every 50 ms from the mempool thread):
 
 ```
  newest on the left
@@ -1534,18 +1557,14 @@ and ten more every 50 ms from the mempool thread):
                             else the LRU's tail
 ```
 
-- Probation over its bound goes first, even under budget: a scan must not
-  grow the cache.
-- Over budget, the promoted onodes come first: probation gets what the
-  budget leaves after the LRU. The hot set goes only when it does not fit
-  by itself.
-- But probation keeps half its share: a shifted working set can still
-  prove itself against a stale LRU.
-- Only *linked* onodes count against the budget. The onode being added is
-  pinned while its own add's trim runs; counting it drained one promoted
-  onode per two arrivals (§10.2).
+| Rule | Reason |
+|---|---|
+| Probation over its bound goes first, even under budget | a scan must not grow the cache |
+| Over budget, the promoted onodes come first: probation gets what the budget leaves after the LRU, **below the floor and the arrivals term if need be** | the hot set goes only when it does not fit by itself |
+| Probation still keeps half its share | a shifted working set can prove itself against a stale LRU |
+| Only *linked* onodes count against the budget | the onode being added is pinned while its own add's trim runs; counting it drained one promoted onode per two arrivals (§10.2) |
 
-When admission is on:
+**When admission is on:**
 
 ```
  mempool thread starts  ──► cache_bins_rotate = true  ──► ratio, floor applied to shards
@@ -1554,26 +1573,30 @@ When admission is on:
  bluestore_cache_age_bin_interval = 0                 ──► ratio reads as 0
 ```
 
-- Promotion needs the bins to move; only the mempool thread moves them. A
-  tool without the thread admits at once, as before. Bins now rotate
+- **Promotion needs the bins to move**, and only the mempool thread moves
+  them. A tool without the thread admits at once, as before. Bins now rotate
   without the autotuner too.
-- Ratio 0 is the old single LRU. Set to 0 at run time, what is on
-  probation stays until used, then is admitted.
-- New perf counter `onodes_probation`; `onodes_pinned` no longer counts
+- **Ratio 0** gives one LRU per shard: every onode is admitted on its first
+  use. It is not the old code line for line: the trim still counts only
+  linked onodes, where the old one also evicted for the pinned ones.
+- **Ratio set to 0 at run time:** what is on probation stays until used and
+  is admitted then, as long as the shard is under budget. Over budget,
+  probation's tail goes before the LRU's. The ghost list is cleared.
+- **Counters:** new `onodes_probation`; `onodes_pinned` no longer counts
   probation onodes.
 
-### 11.3 Commits 3 and 4: the block caches
+### 11.3 Commits 7 and 8: the block caches
 
-BlueStore has two `binned_lru` caches: the default column family (omap) and
-the onode column family. An onode miss is a RocksDB get, which is block
-cache lookups. Same rule, two commits.
+BlueStore has two `binned_lru` caches: the default one, shared by every
+column family but `O`, and the onode column family's own. An onode miss is a
+RocksDB get, which is block cache lookups. Same rule, two commits.
 
-**Commit 3, refactor.** `EvictFromLRU()` and `EraseUnRefEntries()` each
-carried a copy of the eviction sequence; the second copy did not decrement
-the element count, so `elems` kept what it dropped. One `EvictEntry()`,
-one `LRU_InsertAfter()`, no other change.
+**Commit 7, refactor.** `EvictFromLRU()` and `EraseUnRefEntries()` each
+carried a copy of the eviction sequence. The second copy did not decrement
+the element count, so `elems` kept what it dropped. Now there is one
+`EvictEntry()` and one `LRU_InsertAfter()`, with no other change.
 
-**Commit 4, probation.** A shard is one ring list with a sentinel: oldest at
+**Commit 8, probation.** A shard is one ring list with a sentinel: oldest at
 `lru_.next`, evicted first; newest at `lru_.prev`. Probation is a third
 segment at the old end:
 
@@ -1583,7 +1606,8 @@ segment at the old end:
  │ PROBATION           │ LOW-PRI POOL (main)         │ HIGH-PRI POOL       │
  │ used once so far    │ used in two later bins      │ index, filter       │
  │ ≤ 10% of capacity   │                             │ blocks              │
- │ NOT in the age bins │ in the age bins             │ in the age bins     │
+ │ NOT in the age bins │ in the age bins             │ counted at PRI0,    │
+ │                     │                             │ not in the age bins │
  └─────────────────────┴─────────────────────────────┴─────────────────────┘
                      ▲                             ▲
               lru_probation_                 lru_low_pri_
@@ -1591,7 +1615,7 @@ segment at the old end:
           ->next = oldest main)
 ```
 
-Probation's bytes are not in the age bins. The tuner sees them at its
+**Probation's bytes are not in the age bins.** The tuner sees them at its
 lowest priority and does not grow the cache for them: 1.72 → 0.12 GiB in
 scrub (§3.4).
 
@@ -1618,32 +1642,26 @@ A block's life:
 | `HasLaterHit` | one later use already |
 | `IsNew` | inserted, never in the list yet; a lookup while the inserter holds it is not a use |
 
-- `LRU_Insert()` is the one place the rule runs: every return to the list
-  follows a use, with the bin of the moment.
-- Skip probation: high-priority blocks, blocks larger than the share,
-  everything at ratio 0. A held block that the share shrank under joins the
-  main pool on release.
-- **Trimmed on every insert.** `MaintainProbationSize()` evicts probation's
-  oldest while it is over its share: on every release and insert, handle
-  or not, and on a capacity cut. Not only at the tuner's balance.
-- **Newcomers keep half the share.** Cache full, room needed for a
-  probation block, probation below half its share: the main pool's oldest
-  goes instead. Else a full main pool would evict every newcomer before its
-  second use. If the new block overflows the share anyway, the oldest
-  probation block goes, once. Room for a block that skips probation, and a
-  capacity cut, take the oldest blocks, probation's first.
-- **A smaller share throws nothing away.** `SetProbationRatio()` moves the
-  newest probation blocks into the main pool as its oldest (oldest bin)
-  until probation fits.
-- **Off until BlueStore turns it on.** `PriorityCache::PriCache` gets
-  `set_probation_ratio()`, a no-op that `BinnedLRUCache` overrides. The
-  mempool thread sets `rocksdb_cache_probation_ratio` on both caches at
-  start and on change, and 0 before it stops and the DB closes. The mon's
-  cache is untouched. The thread rotates all four caches' bins itself
-  (meta, data, kv, kv onode), autotuner or not.
+`LRU_Insert()` is the one place the rule runs: every return to the list
+follows a use, with the bin of the moment. The rules around it:
+
+| Rule | What happens |
+|---|---|
+| **Some blocks skip probation** | High-priority blocks, blocks larger than the share, and everything at ratio 0. A held block that the share shrank under joins the main pool on release. |
+| **Trimmed outside the tuner's balance** | `MaintainProbationSize()` evicts probation's oldest while it is over its share: on every release, on an insert without a handle, and on a capacity cut. |
+| **Newcomers keep half the share** | Cache full, room needed for a probation block, probation below half its share: the main pool's oldest goes instead. Otherwise a full main pool would evict every newcomer before its second use. |
+| **One eviction on overflow** | If the new block overflows the share anyway, the oldest probation block goes, once. |
+| **Other evictions take probation first** | Room for a block that skips probation, and a capacity cut, take the oldest blocks, probation's first. |
+| **A smaller share throws nothing away** | `SetProbationRatio()` moves the newest probation blocks into the main pool as its oldest (oldest bin) until probation fits. |
+| **Off until BlueStore turns it on** | `PriorityCache::PriCache` gets `set_probation_ratio()`, a no-op that `BinnedLRUCache` overrides. The mempool thread sets `rocksdb_cache_probation_ratio` on both caches at start and on change, and 0 before it stops and the DB closes. The mon's cache is untouched. |
+
+Two more changes:
+
+- The mempool thread rotates all four caches' bins itself (meta, data, kv,
+  kv onode), autotuner or not.
 - New stat `probation` (bytes) in each `rocksdb-cache-*` group.
 
-### 11.4 Commit 6: a squeezed-out hot onode comes straight back
+### 11.4 Commit 10: a squeezed-out hot onode comes straight back
 
 §10.5's case: a hot set bigger than the tuner's budget. A plain LRU holds
 whatever the budget allows. With probation in the way it does not:
@@ -1670,58 +1688,83 @@ whatever the budget allows. With probation in the way it does not:
 
 This is 2Q's *A1out*. Per shard:
 
-- **Containers.** `ghosts`, a list of 64-bit keys, oldest first; `ghost_pos`,
-  key → place. Both in the `bluestore_cache_other` mempool, so the tuner
-  charges them to the meta cache. Tens of bytes per key.
-- **Remember on eviction.** `_trim_to()` pops an onode from the LRU (not
-  probation), the object exists, admission on: `_ghost_add()` puts the key
-  at the back. A key evicted again moves to the back. Capped at the shard's
-  budget, up to four oldest dropped per add.
-- **Take on arrival.** In `_touch()`, an arrival (first use ended, not
-  linked, not popped): `_ghost_take()`. Found: forget the key, link to the
-  LRU's front, promoted. Not found: probation.
-- **The key.** 64-bit hash of the whole id: name, namespace, locator key,
-  pool, snap, placement hash, generation, shard. `std::hash<ghobject_t>` is
-  the 32-bit placement hash, shared by same-named objects of two pools. A
-  collision promotes a stranger; the LRU ages it out.
-- **Not remembered.** Probation's residue (a scan), deleted objects (name
-  reuse), evictions with admission off. Admission turned off clears the
-  list.
+| Part | How it works |
+|---|---|
+| **Containers** | `ghosts`, a list of 64-bit keys, oldest first; `ghost_pos`, key → place. Both are in the `bluestore_cache_other` mempool, so the tuner charges them to the meta cache. Tens of bytes per key. |
+| **Remember on eviction** | When `_trim_to()` pops an onode from the LRU (not from probation), the object exists and admission is on, `_ghost_add()` puts the key at the back. A key evicted again moves to the back. |
+| **Bound** | Capped at the shard's budget; up to four of the oldest keys are dropped per add. |
+| **Take on arrival** | In `_touch()`, for an arrival (first use ended, not linked, not popped), `_ghost_take()` looks the key up. Found: the key is forgotten and the onode goes to the LRU's front, promoted. Not found: probation. |
+| **The key** | A 64-bit hash of the whole id: name, namespace, locator key, pool, snap, placement hash, generation, shard. `std::hash<ghobject_t>` would not do: it is built only from the 32-bit placement hash, snap, generation and shard, so same-named objects of two pools share it. A collision promotes a stranger; the LRU ages it out. |
+| **Not remembered** | Probation's residue (a scan), deleted objects (name reuse), and evictions with admission off. Turning admission off clears the list. |
 
 The §10.5 RBD read phase has not been re-run with the ghost list yet; its
 numbers belong here when it has.
 
-### 11.5 Commits 2, 5 and 7: the tests
+### 11.5 Commits 6, 9 and 11: the tests
 
 Each test drives one shard directly and rotates the bins by hand, so none
 depends on the RocksDB version's Cache API or the mempool thread.
 
-| Group | Pinned down |
+**Onode admission (12 tests, commit 6):**
+
+- promotion after two later bins
+- a shard starts with probation off; ratio 0 admits at once
+- a scan beside a hot set evicts the scan, not the hot set
+- a short budget squeezes probation, not the hot set
+- arrivals at budget do not drain the hot set
+- a shifted working set is promoted at budget
+- the floor is an option and keeps the newest arrivals
+- a popped pinned onode starts over but keeps its later use
+- ratio set to 0 keeps probation's onodes
+
+**Block probation (16 tests, commit 9):**
+
+- promotion after two later bins
+- a block shared before first release starts on probation
+- ratio 0; off until a ratio is set; lowering the ratio keeps the blocks
+- trimmed to its share under capacity
+- eviction spares probation below half its share, takes it at or above
+- list pointers after removing the newest entries
+- `EraseUnRefEntries` keeps the count
+- high-priority and oversized blocks are admitted at once
+- a held block too big returns to the main pool
+- no double eviction on overflow
+- a capacity cut takes probation first
+- no main-pool eviction for a block that skips probation
+
+**Ghost list (5 tests, commit 11):**
+
+- a re-missed LRU onode skips probation, an unknown one does not
+- bounded by the budget
+- a key records its latest eviction
+- nothing remembered with admission off
+- turning it off forgets
+
+**The hot-set test is §10's:**
+
+| Step | Value |
 |---|---|
-| Onode admission (12) | promotion after two later bins; a shard starts with probation off; ratio 0 admits at once; a scan beside a hot set evicts the scan, not the hot set; a short budget squeezes probation, not the hot set; arrivals at budget do not drain the hot set; a shifted working set is promoted at budget; the floor is an option and keeps the newest arrivals; a popped pinned onode starts over but keeps its later use; ratio set to 0 keeps probation's onodes |
-| Block probation (16) | promotion after two later bins; a block shared before first release starts on probation; ratio 0; trimmed to its share under capacity; eviction spares probation below half, takes it at or above; list pointers after removing the newest entries; `EraseUnRefEntries` keeps the count; high-priority and oversized blocks admitted at once; off until a ratio is set; lowering the ratio keeps the blocks; a held block too big returns to the main pool; no double eviction on overflow; a capacity cut takes probation first; no main-pool eviction for a block that skips probation |
-| Ghost list (5) | a re-missed LRU onode skips probation, an unknown one does not; bounded by the budget; a key records its latest eviction; nothing remembered with admission off; turning it off forgets |
+| Hot set | 1,000 promoted onodes, touched every bin |
+| Scan | 400 new onodes per bin, for six bins |
+| Budget | hot set plus four bins of arrivals |
+| Without the arrival ring | probation holds 2,400 and the first hot onode is gone |
+| With it | probation holds 1,600 and the hot set is intact |
 
-The hot-set test is §10's: 1,000 promoted onodes touched every bin, a scan
-of 400 per bin for six bins, then a budget of hot set plus four bins.
-Without the arrival ring probation holds 2,400 and the first hot onode is
-gone; with it, 1,600 and the hot set is intact.
-
-### 11.6 Commit 8: the knobs
+### 11.6 Commit 12: the knobs
 
 A *Cache Admission* section in the BlueStore configuration reference, and a
 release note.
 
 | Option | Default | 0 means |
 |---|---:|---|
-| `bluestore_onode_cache_probation_ratio` | 0.1 | one LRU per shard, as before |
+| `bluestore_onode_cache_probation_ratio` | 0.1 | one LRU per shard: every onode admitted on first use |
 | `bluestore_onode_cache_probation_floor` | 1024 | no floor; raise with `osd_backfill_scan_max` |
 | `rocksdb_cache_probation_ratio` | 0.1 | every block to the main pool at once |
 
-- All three change at run time; the mempool thread applies them.
-- Both admissions are on only while that thread rotates the bins: not in
+- **All three change at run time;** the mempool thread applies them.
+- **Both admissions are on only while that thread rotates the bins:** not in
   tools without it, not in the mon, not with
   `bluestore_cache_age_bin_interval` 0.
-- Counters: `onodes_probation` (bluestore), `probation` (each
+- **Counters:** `onodes_probation` (bluestore), `probation` (each
   `rocksdb-cache-*`). §10.5's method, onode counters between phases, shows
   what the ghost list does on a workload.
