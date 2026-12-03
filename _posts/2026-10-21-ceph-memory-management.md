@@ -7,13 +7,18 @@ tags: [ceph, bluestore, osd, memory, cache, rocksdb, tcmalloc, mempool, priority
 * TOC
 {:toc}
 
-**Summary.** A Ceph OSD manages memory around one number, `osd_memory_target`:
-it measures how much memory it really has mapped, and grows or shrinks four
-caches so that the total lands on that number. The four caches are the two
-RocksDB block caches, BlueStore's metadata cache and BlueStore's data cache; a
-tuner called PriorityCache hands memory to them by how recently each cache's
-entries were used, and a background thread turns the result into per-shard
-limits and evicts the rest. This post explains the configuration options, how
+**Summary.** A Ceph OSD manages memory around one number,
+`osd_memory_target`.
+
+| Step | What happens |
+|---|---|
+| Measure | The OSD reads how much memory it really has mapped. |
+| Resize | It grows or shrinks four caches so that the total lands on the target. |
+| Split | A tuner called PriorityCache hands memory to the caches by how recently each cache's entries were used. |
+| Enforce | A background thread turns the result into per-shard limits and evicts the rest. |
+
+The four caches are the two RocksDB block caches, BlueStore's metadata cache
+and BlueStore's data cache. This post explains the configuration options, how
 the caches are grouped, and which code paths do the work, with references to
 Ceph v21.3.0.
 
@@ -24,11 +29,14 @@ which is the only place other daemons enter the picture.
 ## 1. The one number: `osd_memory_target`
 
 `osd_memory_target` is the amount of memory the OSD tries to keep *mapped*.
-"Mapped" means memory the process has actually taken from the kernel and not
-given back, as reported by the memory allocator (tcmalloc). It is not a hard
-limit. The OSD does not refuse allocations when it goes over; it shrinks its
-caches to make room, down to a floor. Six more options decide where the number
-comes from and what BlueStore does with it.
+
+- **Mapped** means memory the process has actually taken from the kernel and
+  not given back, as reported by the memory allocator (tcmalloc).
+- **It is not a hard limit.** The OSD does not refuse allocations when it goes
+  over; it shrinks its caches to make room, down to a floor.
+
+Six more options decide where the number comes from and what BlueStore does
+with it.
 
 ### 1.1 The seven options in one view
 
@@ -164,13 +172,18 @@ the ceiling, below what the target would allow. That is what the test VM of
 §14 showed, with 0.1–0.46 GiB outside the caches. In case B the loop
 decides it, and the three options only bound how far it can go.
 
-**`osd_memory_base`** (768 MiB). The guess for everything that is not
-cache: memtables, pg log, in-flight messages, OSD maps, threads, tcmalloc
-free lists. It is subtracted whole at every target, so it weighs more as the
-target shrinks: alone it is 19 % of 4 GiB and 38 % of 2 GiB; with the
-fragmentation share, a third and more than half (§14.1). Raising it only
-lowers the ceiling; it hands memory to nothing. Which parts it has to cover
-and when the guess is too low is §14 and §15.
+**`osd_memory_base`** (768 MiB). The guess for everything that is not cache:
+memtables, pg log, in-flight messages, OSD maps, threads, tcmalloc free lists.
+It is subtracted whole at every target, so it weighs more as the target
+shrinks:
+
+| Target | Base alone | Base plus the fragmentation share (§14.1) |
+|---|---|---|
+| 4 GiB | 19 % | a third |
+| 2 GiB | 38 % | more than half |
+
+- Raising it only lowers the ceiling; it hands memory to nothing.
+- Which parts it has to cover, and when the guess is too low, is §14 and §15.
 
 **`osd_memory_expected_fragmentation`** (0.15, range 0–1). The share of the
 *target* assumed held by the allocator but used by no object. Unlike the
@@ -358,16 +371,21 @@ each ratio must be in [0, 1], their sum must not exceed 1, and
 `cache_data_ratio = 1 − meta − kv − kv_onode`, clamped at 0
 ([L6226](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L6226)).
 
-Two sizing options exist only for the static case, when autotuning is off:
+Two sizing options matter mainly in the static case, when no tuner exists:
 
 | Option | Default | Used when |
 |---|---|---|
-| `bluestore_cache_size` | 0 (= pick by media) | `bluestore_cache_autotune = false` |
+| `bluestore_cache_size` | 0 (= pick by media) | No tuner exists: `bluestore_cache_autotune = false`, or `rocksdb_cache_type` is not `binned_lru` (§3.1) |
 | `bluestore_cache_size_hdd` / `_ssd` | 1 GiB / 3 GiB | Same; chosen by whether the device is rotational ([L6189](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L6189)) |
 
-With `bluestore_cache_autotune = true` (the default), these sizes are
-replaced by the tuner's result, but the ratios still matter: they become the
-weights the tuner uses when caches compete (§6).
+With the tuner on (the default):
+
+- These sizes are replaced by the tuner's result. They only set the kv block
+  cache's starting size when the database opens, `kv_ratio × cache_size`
+  ([L8280](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L8280)),
+  which holds until the first `balance()`.
+- **The ratios still matter**: they become the weights the tuner uses when
+  caches compete (§6).
 
 ### 3.1 How the pieces connect
 
@@ -527,7 +545,7 @@ fill them:
 
 | Level | kv / kv_onode (RocksDB) | meta / data (BlueStore) |
 |---|---|---|
-| `PRI0` | The bytes in RocksDB's high-priority pool (index and filter blocks marked high priority) plus 64 MiB, rounded up to a chunk (§6.3), so at least 64 MiB even when the pool is empty ([BinnedLRUCache.cc:776](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/rocksdb_cache/BinnedLRUCache.cc#L776)) | Nothing; BlueStore puts nothing in PRI0 ([BlueStore.h:2618](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2618)) |
+| `PRI0` | The bytes in RocksDB's high-priority pool (index and filter blocks marked high priority, none by default) plus 64 MiB, rounded up to a chunk (§6.3), so at least 64 MiB even when the pool is empty ([BinnedLRUCache.cc:776](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/rocksdb_cache/BinnedLRUCache.cc#L776)) | Nothing; BlueStore puts nothing in PRI0 ([BlueStore.h:2618](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2618)) |
 | `PRI1` … `PRI10` | Bytes whose last use falls in age bin range *p* | Same |
 | `PRI11` (`LAST`) | Everything older than the last bin | Same |
 
@@ -724,12 +742,15 @@ Read as an order of service, first to last:
 | 3 | `PRI10` | The main content of `kv_onode`. |
 | 4 | `LAST` | Entries of all four older than 720 s (§18). |
 
-Take away: `kv`, `meta` and `data` have the same priorities and differ only
-in ratio, and the ratio matters only at the level where memory runs out and
-at `LAST`. `kv_onode` is placed behind them by its age bins; a likely reason
-is that an onode held in the meta cache makes its RocksDB block a second
-copy. Moving the `720` to an earlier position in
-`bluestore_cache_age_bins_kv_onode` would put it level with the others.
+Take away:
+
+- `kv`, `meta` and `data` share the same age levels (`PRI1`–`PRI6` and
+  `LAST`) and differ there only in ratio. `kv` also has a `PRI0` request.
+- The ratio matters only at the level where memory runs out, and at `LAST`.
+- `kv_onode` is placed behind them by its age bins. A likely reason is that an
+  onode held in the meta cache makes its RocksDB block a second copy.
+- Moving the `720` to an earlier position in
+  `bluestore_cache_age_bins_kv_onode` would put it level with the others.
 
 Within one level no cache is served before another. The manager keeps the
 caches in an unordered map and visits them in hash order, but every share in
@@ -738,26 +759,32 @@ after the round (§6.2). The visiting order changes nothing but a few bytes
 of rounding.
 
 Each cache below ends with the call stacks that allocate and free its
-entries, recorded on a live OSD: ceph `21.3.0-2868-gba165903a5a`
-(RelWithDebInfo, vstart, four OSDs, `osd_memory_target` = 1 GiB, so the
-tuner sits at the 128 MiB floor, `balance()` assigns nothing, every cache
-gets the 64 MiB minimum chunk, and the shards trim all the time). The probes are perf
-uprobes on the OSD binary with DWARF unwinding, taken during recovery pushes,
-client reads, and cold reads after a `compact`; the script is
-[`cachestacks.sh`]({{ site.baseurl }}/code/ceph/cachestacks.sh) and the
-folding is [`cachefold.py`]({{ site.baseurl }}/code/ceph/cachefold.py).
-A stack reads top-down from the probed function, `*` marks an inlined frame,
-the number is how often that exact stack fired in one window, and `std::`
-and thread-pool frames are dropped.
+entries, recorded on a live OSD.
 
-Two things the binary taught about probing it. The constructors of `Onode`
-and `Buffer` are inlined into every caller, so the class's `operator new`
-and `operator delete` are probed instead; they are out-of-line mempool
-allocators and fire for every object. And `BinnedLRUCacheShard::Insert()`
-has an out-of-line copy for the vtable that is never executed, because its
-only caller, `rocksdb_cache::ShardedCache::Insert()`, inlined it: a probe on
-it attaches cleanly and counts zero. bpftrace cannot do this job on this
-build: without frame pointers its `ustack()` stops after two frames.
+| Item | Value |
+|---|---|
+| Build | ceph `21.3.0-2868-gba165903a5a`, RelWithDebInfo, vstart, four OSDs |
+| Target | `osd_memory_target` = 1 GiB, so the tuner sits at the 128 MiB floor: `balance()` assigns nothing, every cache gets the 64 MiB minimum chunk, and the shards trim all the time |
+| Probes | perf uprobes on the OSD binary with DWARF unwinding |
+| Load | recovery pushes, client reads, and cold reads after a `compact` |
+| Tools | [`cachestacks.sh`]({{ site.baseurl }}/code/ceph/cachestacks.sh) records the stacks, [`cachefold.py`]({{ site.baseurl }}/code/ceph/cachefold.py) folds them |
+
+How to read a stack: it runs top-down from the probed function, `*` marks an
+inlined frame, the number is how often that exact stack fired in one window,
+and `std::` and thread-pool frames are dropped.
+
+Three things the binary taught about probing it:
+
+- **Constructors are inlined.** The constructors of `Onode` and `Buffer` are
+  inlined into every caller, so the class's `operator new` and
+  `operator delete` are probed instead; they are out-of-line mempool
+  allocators and fire for every object.
+- **A probe can attach cleanly and count zero.**
+  `BinnedLRUCacheShard::Insert()` has an out-of-line copy for the vtable that
+  is never executed, because its only caller,
+  `rocksdb_cache::ShardedCache::Insert()`, inlined it.
+- **bpftrace cannot do this job on this build.** Without frame pointers its
+  `ustack()` stops after two frames.
 
 ### 8.1 The onode cache: an LRU with pinning
 
@@ -883,8 +910,15 @@ its ghost record is still around, before it is treated as hot. A touch in
 
 Trim in
 [`_trim_to()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L1521)
-sizes `warm_in` to `max × kin_ratio`, `hot` to the rest, and `warm_out` to a
-*count* of ghosts derived from the average buffer size times `kout_ratio`.
+sizes the three lists:
+
+| List | Limit |
+|---|---|
+| `warm_in` | `max × kin_ratio` bytes |
+| `hot` | the rest of `max` |
+| `warm_out` | a *count* of ghosts: `(max / average buffer size) × kout_ratio` |
+
+If `hot` or `warm_in` holds less than its limit, the other may use the slack.
 
 Each buffer's data moves between memory pools as it changes state. This
 state diagram shows the lifecycle.
@@ -904,8 +938,11 @@ stateDiagram-v2
 
 Take away: `bluestore_cache_data` in a mempool dump already includes the data
 of writes still in flight, because `_add_buffer` re-tags it at once. The
-`bluestore_writing` tag lasts only for the moment in between. Deferred-write
-data is the exception; it sits in `bluestore_writing_deferred`.
+`bluestore_writing` tag lasts only for the moment in between. Deferred writes
+are no exception: their in-flight buffer is counted in
+`bluestore_cache_data` too, and
+`bluestore_writing_deferred` holds a second copy, made for the deferred I/O
+([`DeferredBatch::prepare_write()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L5170)).
 
 The tagging is in
 [`_add_buffer`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L1705)
@@ -1090,14 +1127,16 @@ free, insert into a full shard                        (inlined into ShardedCache
   rocksdb_cache::BinnedLRUCacheShard::FreeDeleted    -> Block::~Block
 ```
 
-Take away: both free paths exist, neither freed a block in this run. At
-the floor each RocksDB cache is handed its 64 MiB minimum chunk and never
-shrinks, and the kv_onode cache's usage stayed under it (`rocksdb-cache-O` in
-`perf dump`: capacity 64 MiB, usage 48 MiB, 10,743 blocks after 32,750
-inserts over the OSD's life). So on a small OSD the RocksDB caches only
-grow to the chunk; the `hits`, `misses` and `inserts` counters there are
-the way to see them work, since `dump_objectstore_kv_stats` needs
-`rocksdb_perf` on.
+Take away: both free paths exist, neither freed a block in this run.
+
+- At the floor each RocksDB cache is handed its 64 MiB minimum chunk and
+  never shrinks.
+- The kv_onode cache's usage stayed under it. `rocksdb-cache-O` in
+  `perf dump`: capacity 64 MiB, usage 48 MiB, 10,743 blocks after 32,750
+  inserts over the OSD's life.
+- So on a small OSD the RocksDB caches only grow to the chunk. The `hits`,
+  `misses` and `inserts` counters there are the way to see them work, since
+  `dump_objectstore_kv_stats` needs `rocksdb_perf` on.
 
 ## 9. Mempools: how BlueStore knows what it uses
 
@@ -1180,8 +1219,10 @@ data they point to, so it belongs to meta. The data itself is in
 
 ## 10. What changes at runtime, and what does not
 
-Only the four `osd_memory_*` sizing options carry the `runtime` flag, and
-of the keys BlueStore tracks only some have a handler.
+Among the cache-sizing options, only the four `osd_memory_*` options take
+effect at runtime. `rocksdb_cache_size` also carries the `runtime` flag, but
+nothing reads it again after the database opens. Of the keys BlueStore
+tracks, only some have a handler.
 From
 [`BlueStore::handle_conf_change()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L5918)
 and
@@ -1279,12 +1320,16 @@ defaults:
 
 ## 13. A case: the page cache "beat" BlueStore's cache
 
-[PR #72884](https://github.com/ceph/ceph/pull/72884) lets BlueStore read
-object data through the kernel's page cache. Its author measured hot 4K
-random reads and found 1 GiB OSDs plus the page cache 21 % faster than
-OSDs with a 4 GiB target. Two explanations are possible: the kernel caches
-data better than BlueStore, or BlueStore's cache was not using the memory
-it had. I repeated the test on a 4-OSD vstart cluster and found the second.
+[PR #72884](https://github.com/ceph/ceph/pull/72884) lets BlueStore read object data through the kernel's page cache. Its
+author measured hot 4K random reads and found 1 GiB OSDs plus the page cache
+21 % faster than OSDs with a 4 GiB target.
+
+Two explanations are possible:
+
+1. The kernel caches data better than BlueStore.
+2. BlueStore's cache was not using the memory it had.
+
+I repeated the test on a 4-OSD vstart cluster and found the second.
 
 ### 13.1 The test
 
@@ -1340,15 +1385,16 @@ Two things it was *not*:
 
 ### 13.3 Why the cache stops at 70 % of its budget
 
-First, what a shard is. BlueStore does not keep one data cache and one
-onode cache; it cuts each into N independent pieces, so that the OSD's op
-threads do not all wait for one lock. N is `osd_num_cache_shards`, 32 by
-default and fixed at start, passed by `OSD::init()` to
-[`set_cache_shards()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L9405); it is
-independent of the op-queue shard count.
-Each piece has its own lock, its own 2Q lists and its own byte limit. Every
-collection, that is every PG on the OSD, belongs to exactly one piece, and
-all of that PG's data is cached there. Budget cannot move between pieces.
+First, what a shard is. BlueStore does not keep one data cache and one onode
+cache; it cuts each into N independent pieces, so that the OSD's op threads
+do not all wait for one lock.
+
+- **N** is `osd_num_cache_shards`, 32 by default and fixed at start, passed
+  by `OSD::init()` to [`set_cache_shards()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L9405); it is independent of the op-queue shard count.
+- **Each piece** has its own lock, its own 2Q lists and its own byte limit.
+- **Every collection**, that is every PG on the OSD, belongs to exactly one
+  piece, and all of that PG's data is cached there.
+- **Budget cannot move between pieces.**
 
 ```
         data cache budget, committed by the tuner: 816 MiB
@@ -1362,14 +1408,16 @@ all of that PG's data is cached there. Budget cannot move between pieces.
   ...        ...        ...        ...            ...
 ```
 
-[`_resize_shards()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L5699) gives every
-buffer shard the same limit, the committed bytes divided by the shard
-count (L5752). A collection goes to a shard by its PG number modulo the
-count ([`hash_to_shard()`](https://github.com/ceph/ceph/blob/v21.3.0/src/osd/osd_types.h#L634)), and the PGs an OSD
-is primary for do not spread evenly: on a 4-OSD vstart with 320 PGs, two to
-five primaries per shard on average depending on the OSD, the busiest shard
-carried 1.5 to 2 times the average and one or two shards had no primary at
-all.
+Two facts combine:
+
+- **Even limits.** [`_resize_shards()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L5699) gives every buffer shard the same limit, the
+  committed bytes divided by the shard count (L5752).
+- **Uneven load.** A collection goes to a shard by its PG number modulo the
+  count ([`hash_to_shard()`](https://github.com/ceph/ceph/blob/v21.3.0/src/osd/osd_types.h#L634)), and the PGs an OSD is primary for do not spread evenly.
+
+On a 4-OSD vstart with 320 PGs there were two to five primaries per shard on
+average, depending on the OSD. The busiest shard carried 1.5 to 2 times the
+average, and one or two shards had no primary at all.
 
 ```
 toy example with 8 shards (the OSD has 32): the tuner commits 816 MiB; each shard is allowed 816 / 8 = 102 MiB
@@ -1382,14 +1430,16 @@ held       102   102    70    70    90   102   102   102  MiB  = 740 of 816
              ^ full: trims on every insert   ^ never fills: 32 + 32 + 12 = 76 MiB stranded
 ```
 
-The loaded shards sit at their limit and
-[`_trim()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L1550) runs after every
-buffer insert (`did_read`, `write`), trimming the shard back to its byte
-limit; the light shards never reach theirs. The budget that is stranded in
-the light shards is lost, and inside a loaded shard the 2Q split between
-`warm_in` and `hot` (§8.2) loses a little more. Measured: 574 MiB held of
-816 committed, which is where the 85 % hit rate comes from. More budget
-only helps by accident, when even the busiest shard fits.
+- **Loaded shards** sit at their limit. [`_trim()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L1550) runs after every buffer insert
+  (`did_read`, `write`) and trims the shard back to its byte limit.
+- **Light shards** never reach their limit, and the budget stranded in them
+  is lost.
+- Inside a loaded shard the 2Q split between `warm_in` and `hot` (§8.2) loses
+  a little more.
+
+Measured: **574 MiB held of 816 committed**, which is where the 85 % hit rate
+comes from. More budget only helps by accident, when even the busiest shard
+fits.
 
 ### 13.4 The fix
 
@@ -1399,15 +1449,16 @@ Keep a small floor per shard and split the rest by what each shard holds:
 max_i = floor + (committed - N * floor) * held_i / sum(held)      floor = (committed / N) / 8
 ```
 
-The limits still add up to at most the committed size. A shard at its
-limit gains budget as long as another shard holds less than its share, so
-the split follows the data in a few rounds of the mempool thread. A shard
-holding exactly its even share is a fixed point, so when every shard wants
-more than its share the split stays even, as today. The onode shards keep
-the even split for now, because their count includes pinned onodes that
-cannot be evicted. The change is confined to `_resize_shards()`:
-[`shard-demand.patch`]({{ site.baseurl }}/code/ceph/shard-demand.patch),
-filed as [tracker #82021](https://tracker.ceph.com/issues/82021), fix in
+- The limits still add up to at most the committed size.
+- A shard at its limit gains budget as long as another shard holds less than
+  its share, so the split follows the data in a few rounds of the mempool
+  thread.
+- A shard holding exactly its even share is a fixed point, so when every
+  shard wants more than its share the split stays even, as today.
+- The onode shards keep the even split for now, because their count includes
+  pinned onodes that cannot be evicted.
+
+The change is confined to `_resize_shards()`: [`shard-demand.patch`]({{ site.baseurl }}/code/ceph/shard-demand.patch), filed as [tracker #82021](https://tracker.ceph.com/issues/82021), fix in
 [PR #73018](https://github.com/ceph/ceph/pull/73018).
 
 Same fw settings, same test, with the patch:
@@ -1418,21 +1469,29 @@ Same fw settings, same test, with the patch:
 | fw + patch | 105,585 | 100 % | 0.95 ms | 0.046 ms | 33 to 43 µs | 3.4 GiB |
 | pc | 98,032 | page cache | 1.04 ms | 0.071 ms | 37 to 48 µs | 3.7 GiB |
 
-With a 2 GiB hot region the patched fw arm gives 107,543 IOPS against
-98,020 for the page cache, at 2.4 against 2.7 GiB. A later A/B on the same
-cluster with the reviewed patch, the stock and patched binaries built from
-one tree, and disk reads per OSD recorded as cache-independent evidence
-gave the same picture: 5,643 IOPS with 77 to 253 MiB read from disk per
-OSD, against 106,712 with none. BlueStore's own cache beats the page cache
-on every column once it is allowed to hold the data.
+With a 2 GiB hot region the patched fw arm gives 107,543 IOPS against 98,020
+for the page cache, at 2.4 against 2.7 GiB.
+
+A later A/B on the same cluster gave the same picture. It used the reviewed
+patch, stock and patched binaries built from one tree, and disk reads per OSD
+recorded as cache-independent evidence:
+
+| Binary | IOPS | Read from disk per OSD |
+|---|---|---|
+| stock | 5,643 | 77 to 253 MiB |
+| patched | 106,712 | none |
+
+Take away: BlueStore's own cache beats the page cache on every column once it
+is allowed to hold the data.
 
 The other side of the change, what the data cache's growth costs the
 other caches, is traced in §17.
 
 ### 13.5 Three more things the tuner does to a small OSD
 
-- It only lets a cache grow by 64 MiB plus one chunk per 5-second round,
-  because [`request_cache_bytes()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2618)
+- It only lets a cache's commit run 64 MiB plus one chunk ahead of what it
+  holds per 5-second round, plus its ratio share of any memory left at
+  `LAST`, because [`request_cache_bytes()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2618)
   asks for what the cache already holds (§6.3).
 - At the `LAST` priority the defaults give the data cache 6 % (§6.2), and
   `osd_memory_base` takes 768 MiB before any cache is sized (§2). On a
@@ -1457,14 +1516,16 @@ other caches, is traced in §17.
 
 ### 14.1 The answer in one view
 
-The target sizes the caches and nothing else. Everything else the OSD
-allocates has its own bound, set by other options, and `osd_memory_base`
-is a fixed guess for the sum of those bounds. With the fragmentation share,
-the part kept from the caches is a third of the target at 4 GiB and more
-than half at 2 GiB. Measured on four capped OSDs,
-a 2 GiB target never came close to its cgroup limit, so 2 GiB works for a
-normal read/write/recovery mix. It is not a safe *default* until the parts
-outside the target are tied to it.
+**The target sizes the caches and nothing else.**
+
+- Everything else the OSD allocates has its own bound, set by other options,
+  and `osd_memory_base` is a fixed guess for the sum of those bounds.
+- With the fragmentation share, the part kept from the caches is a third of
+  the target at 4 GiB and more than half at 2 GiB.
+- Measured on four capped OSDs, a 2 GiB target never came close to its cgroup
+  limit, so 2 GiB works for a normal read/write/recovery mix.
+- It is not a safe *default* until the parts outside the target are tied to
+  it.
 
 ```
 osd_memory_target = 2048 MiB
@@ -1496,14 +1557,15 @@ osd_memory_target = 2048 MiB
 
 ### 14.2 What was measured
 
-[`memtarget.sh`]({{ site.baseurl }}/code/ceph/memtarget.sh) runs the vstart
-cluster of §13 (4 OSDs, 512 PGs, pool size 2, 6 GiB RBD image) with each
-OSD in its own cgroup capped at 2 GiB (`memory.oom.group = 1`, so a kill is
-visible) and `osd_memory_target` 2 GiB. The phases are: idle, 4 GiB
-sequential write, 4K random write (180 s), 4K random read (120 s), recovery
-(osd.0 out, then in) and a deep scrub. A sampler reads the cgroup and RSS
-every 5 s; at the end of each phase it stores `perf dump`,
-`dump_mempools` and `heap stats` of every OSD.
+[`memtarget.sh`]({{ site.baseurl }}/code/ceph/memtarget.sh) runs the vstart cluster of §13 with each OSD capped at 2 GiB.
+
+| Item | Value |
+|---|---|
+| Cluster | 4 OSDs, 512 PGs, pool size 2, 6 GiB RBD image |
+| Cap | each OSD in its own cgroup capped at 2 GiB, with `memory.oom.group = 1` so a kill is visible |
+| Target | `osd_memory_target` 2 GiB |
+| Phases | idle, 4 GiB sequential write, 4K random write (180 s), 4K random read (120 s), recovery (osd.0 out, then in), deep scrub |
+| Sampling | cgroup and RSS every 5 s; `perf dump`, `dump_mempools` and `heap stats` of every OSD at the end of each phase |
 
 | Arm | Options on top of the defaults | Binary |
 |---|---|---|
@@ -1557,17 +1619,22 @@ any phase.
 
 ### 14.3 Why the default is still 4 GiB
 
-The tuner measures `mapped` once per round and moves the cache total a
-fraction of the way toward the ceiling while `mapped` is under the target,
-and toward the floor while it is over; the fraction is the relative gap
-(1 − mapped/target, or 1 − target/mapped)
-([`tune_memory()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L119)).
-It sees a memtable or a message buffer only after it was allocated. The
-caches can give back at most about ceiling − 256 MiB (≈ 717 MiB at 2 GiB,
-§1.3), and the shrink is one step per `bluestore_cache_autotune_interval`
-(5 s). Anything outside the caches that grows faster or larger than that
-makes RSS pass the target; whether the OSD dies is then decided by the
-cgroup, not by Ceph.
+**The tuner only reacts.**
+
+- It measures `mapped` once per `osd_memory_cache_resize_interval` (1 s).
+  While `mapped` is under the target it moves the cache total a fraction of
+  the way toward the ceiling, and while it is over, toward the floor. The
+  fraction is the relative gap:
+  1 − mapped/target, or 1 − target/mapped ([`tune_memory()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L119)).
+- It sees a memtable or a message buffer only after it was allocated.
+- The caches can give back at most about ceiling − 256 MiB (≈ 717 MiB at
+  2 GiB, §1.3). The caches pick up the new total only at the next
+  `balance()`, every `bluestore_cache_autotune_interval` (5 s), so one cut
+  can contain up to five steps (§1.4).
+
+Anything outside the caches that grows faster or larger than that makes RSS
+pass the target; whether the OSD dies is then decided by the cgroup, not by
+Ceph.
 
 ```
             what can grow outside the caches at 2 GiB, worst case
@@ -1587,22 +1654,24 @@ cgroup, not by Ceph.
                 #1 + #2 + #3 ≈ 1.6 GiB   vs   reserve 1075 MiB
 ```
 
-On the VM none of this happened: writes are too slow to fill a memtable,
-and one fio client never had 500 MiB in flight. On an NVMe OSD doing
-50 000 4K writes per second a 16 MiB memtable fills in well under a second
-and the WAL cap is reached in tens of seconds; that is the case the 768 MiB
-base and the 4 GiB default were sized for.
+On the VM none of this happened: writes are too slow to fill a memtable, and
+one fio client never had 500 MiB in flight.
 
-Two details of how the target is set, for completeness. The option has a
-floor of 896 MiB, which is `osd_memory_base` + `osd_memory_cache_min`
-(`global.yaml.in`). Under Kubernetes the default becomes
-`osd_memory_target_cgroup_limit_ratio` (0.8) × `POD_MEMORY_LIMIT`, and with
-`POD_MEMORY_REQUEST` also set the target is min(request, limit × 0.8)
-([`config.cc`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/config.cc#L553)). The target is never
-read from a cgroup file: Ceph's one cgroup reader,
-[`get_cgroup_memory_limit()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/util.cc#L173),
-only fills the `mem_cgroup_limit` field of `ceph osd metadata`, and it reads
-the v1 path, so that field is missing on a cgroup v2 host.
+An NVMe OSD is different. At 50 000 4K writes per second a 16 MiB memtable
+fills in well under a second and the WAL cap is reached in tens of seconds.
+That is the case the 768 MiB base and the 4 GiB default were sized for.
+
+Three details of how the target is set, for completeness:
+
+- **Floor.** The option has a floor of 896 MiB, which is `osd_memory_base` +
+  `osd_memory_cache_min` (`global.yaml.in`).
+- **Kubernetes.** The default becomes `osd_memory_target_cgroup_limit_ratio`
+  (0.8) × `POD_MEMORY_LIMIT`, and with `POD_MEMORY_REQUEST` also set the
+  target is min(request, limit × 0.8) ([`config.cc`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/config.cc#L553)).
+- **No cgroup file.** The target is never read from a cgroup file. Ceph's one
+  cgroup reader, [`get_cgroup_memory_limit()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/util.cc#L173), only fills the `mem_cgroup_limit` field of
+  `ceph osd metadata`, and it reads the v1 path, so that field is missing on
+  a cgroup v2 host.
 
 ### 14.4 What would make 2 GiB a safe default
 
@@ -1662,11 +1731,15 @@ With 1 to 3 in place a 2 GiB OSD looks like this:
 **Summary.** With the shard fix of §13.4 the caches fill their budget, so
 whether a small `osd_memory_target` holds now depends on the memory outside
 them. On four OSDs on c28's four disks, at a 2 GiB target, three consumers
-stand out. RocksDB memtables are bounded only by the WAL size cap (up to
-470 MiB per OSD, 720 MiB on an HDD OSD). Recovery reads stay in the data
-cache although nothing reads them again (+160 to +290 MiB per source OSD).
-The pg log costs 40–70 % more than its mempool reports. §15.7 ranks the
-fixes.
+stand out:
+
+| Consumer | What is wrong | Size |
+|---|---|---|
+| RocksDB memtables | bounded only by the WAL size cap | up to 470 MiB per OSD, 720 MiB on an HDD OSD |
+| Recovery reads | stay in the data cache although nothing reads them again | +160 to +290 MiB per source OSD |
+| pg log | costs more than its mempool reports | 40–70 % more |
+
+§15.7 ranks the fixes.
 
 ### 15.1 The findings in one view
 
@@ -1726,13 +1799,16 @@ created:
 | osd.2 | sda | QEMU SCSI | 12 GiB | 23800/s | 245 MB/s |
 | osd.3 | sdb | QEMU SCSI, rotational | 11 GiB | 822/s | 54 MB/s |
 
-The build is `21.3.0-2873-g3410de9c419`: `main` at d78578929f9 plus 15
-local commits. Two of them matter here: the shard-limit fix of PR #73018,
-and a port of [PR #72964](https://github.com/ceph/ceph/pull/72964), which
-lowers three limits by `osd_memory_target / 4 GiB` and the WAL cap by the
-square root of that ratio. The others are an opt-in page-cache read option
-(off here) and work in progress on BlueStore's aio completion path. At
-2 GiB the OSD log shows what #72964 gives:
+The build is `21.3.0-2873-g3410de9c419`: `main` at d78578929f9 plus 15 local
+commits.
+
+- **Two of them matter here:** the shard-limit fix of PR #73018, and a port
+  of [PR #72964](https://github.com/ceph/ceph/pull/72964), which lowers three limits by `osd_memory_target / 4 GiB` and the
+  WAL cap by the square root of that ratio.
+- **The others** are an opt-in page-cache read option (off here) and work in
+  progress on BlueStore's aio completion path.
+
+At 2 GiB the OSD log shows what #72964 gives:
 
 | Limit | Default (4 GiB) | At 2 GiB |
 |---|---|---|
@@ -1804,15 +1880,18 @@ Three things about the setup matter for the results:
 
 #### 15.3.1 How a write reaches RocksDB's memory
 
-BlueStore commits each transaction as one RocksDB write batch
-([`RocksDBStore::submit_common()`](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/RocksDBStore.cc#L1607)).
-RocksDB appends the batch to its write-ahead log (WAL), a file on disk that
-makes the write durable. Then it inserts each key into a *memtable*, an
-in-memory sorted table, one per column family. A memtable is never edited in
-place: a key written ten times is in it ten times. A *flush* writes a
-memtable out as an SST file, the sorted on-disk format, and keeps only the
-newest version of each key (plus delete markers). Until then every version
-takes memory.
+How a write reaches a memtable, and how it leaves:
+
+1. BlueStore commits each transaction as one RocksDB write batch ([`RocksDBStore::submit_common()`](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/RocksDBStore.cc#L1607)).
+2. RocksDB appends the batch to its write-ahead log (WAL), a file on disk
+   that makes the write durable.
+3. Then it inserts each key into a *memtable*, an in-memory sorted table, one
+   per column family. A memtable is never edited in place: a key written ten
+   times is in it ten times.
+4. A *flush* writes a memtable out as an SST file, the sorted on-disk format,
+   and keeps only the newest version of each key (plus delete markers).
+
+Until the flush, every version takes memory.
 
 BlueStore spreads its keys over column families by key prefix
 ([prefixes](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.cc#L134),
@@ -1987,13 +2066,15 @@ running and families whose active memtable is empty
 ([`HandleWriteBufferManagerFlush()`](https://github.com/ceph/rocksdb/blob/24ea35870fe9b3ba15285ec8746ba97ed5d67ff3/db/db_impl/db_impl_write.cc#L1661)).
 
 A memtable leaves the "active" count as soon as it is full and becomes
-immutable
-([`MemTable::MarkImmutable()`](https://github.com/ceph/rocksdb/blob/24ea35870fe9b3ba15285ec8746ba97ed5d67ff3/db/memtable.h#L442)).
-In the flush log of §15.3.4 only `O`'s three shards and `P` carry real data,
-plus `L` on an HDD OSD. So the active memtables hold about 4 × 16 = 64 MiB
-at most (80 MiB on an HDD OSD). With a 256 MiB budget the triggers need 224
-MiB, or 128 MiB, of active memtables. Neither can happen. Meanwhile the
-immutable memtables, up to 32 in `P` and in `L`, hold hundreds of MiB.
+immutable ([`MemTable::MarkImmutable()`](https://github.com/ceph/rocksdb/blob/24ea35870fe9b3ba15285ec8746ba97ed5d67ff3/db/memtable.h#L442)).
+
+- In the flush log of §15.3.4 only `O`'s three shards and `P` carry real
+  data, plus `L` on an HDD OSD. So the active memtables hold about
+  4 × 16 = 64 MiB at most (80 MiB on an HDD OSD).
+- With a 256 MiB budget the triggers need 224 MiB, or 128 MiB, of active
+  memtables. Neither can happen.
+- Meanwhile the immutable memtables, up to 32 in `P` and in `L`, hold
+  hundreds of MiB.
 
 The wbm256 arm of §15.3.3 tests it. The OSD log confirms the budget
 (`Options.db_write_buffer_size: 268435456`), and the memtables still reached
@@ -2007,14 +2088,16 @@ flush instead of waiting. §15.3.6 tests that.
 #### 15.3.6 Bounding the memtables by merge count instead
 
 The other way to bound memtables is to flush full ones sooner: lower
-`min_write_buffer_number_to_merge`. For `L` and `P` that value is part of
-the column-family definition, which BlueStore writes to the `sharding/def`
-file beside the database at mkfs and reads back when it opens the database
-([`RocksDBStore::verify_sharding()`](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/RocksDBStore.cc#L1034)).
-Changing `bluestore_rocksdb_cfs` later does nothing to an existing OSD;
-`ceph-bluestore-tool reshard` rewrites the definition. The tool in this
-build tree was older than its libraries and crashed, so the arm builds a
-new cluster instead:
+`min_write_buffer_number_to_merge`.
+
+- For `L` and `P` that value is part of the column-family definition, which
+  BlueStore writes to the `sharding/def` file beside the database at mkfs and
+  reads back when it opens the database ([`RocksDBStore::verify_sharding()`](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/RocksDBStore.cc#L1034)).
+- Changing `bluestore_rocksdb_cfs` later does nothing to an existing OSD;
+  `ceph-bluestore-tool reshard` rewrites the definition.
+
+The tool in this build tree was older than its libraries and crashed, so the
+arm builds a new cluster instead:
 
 1. `memopt.sh down`
 2. `CFS="m(3) p(3,0-12) O(3,0-13)=block_cache={type=binned_lru} L=min_write_buffer_number_to_merge=2 P=min_write_buffer_number_to_merge=2" memopt.sh up`
@@ -2119,12 +2202,14 @@ The other paths differ:
   [`handle_sub_read()`](https://github.com/ceph/ceph/blob/v21.3.0/src/osd/ECBackend.cc#L517),
   so EC recovery reads are cached too.
 
-The flag came with commit fabd6357e42 (2015, "ReplicatedPG: Don't cache
-recovery and scrub data"). It set the flag to false where a client op waits
-for the object, since the client reads it next. The background paths were
-left at the constructor's default, which is also false. A 2016 cleanup
-(3a28d01c4ba) removed one of the explicit assignments as redundant. Since
-then no push read has used DONTNEED; only the pull reply does.
+The history of the flag:
+
+| When | Commit | What it did |
+|---|---|---|
+| 2015 | fabd6357e42, "ReplicatedPG: Don't cache recovery and scrub data" | Added the flag. Set it to false where a client op waits for the object, since the client reads it next. The background paths were left at the constructor's default, which is also false. |
+| 2016 | 3a28d01c4ba, a cleanup | Removed one of the explicit assignments as redundant. |
+
+Since then no push read has used DONTNEED; only the pull reply does.
 
 `memopt.sh recovery` measures the effect:
 
@@ -2370,15 +2455,17 @@ The pieces:
 - Every request in it is also in the pg log, which `check_in_progress_op()`
   checks next, so the copy answers nothing the pg log would not.
 
-The numbers fit: osd.0 was primary for 52 of its 108 PGs, 48 of them at
-the 1500 cap, so about 72000 extra dups; 150000 + 72000 is the 220000
-counted. On `main` with the default 3000 (§15.9) the mempool's dups per PG
-climbed to 3600–4100 and fell by 1200–1500 at every OSD restart, when the
-projected logs start empty. A direct check there: after 15 minutes of
-writes on a new cluster each OSD's mempool held 77000–130000 more dups
-than the logs of its PG instances, within 0.5 % of Σ min(writes, 3000)
-over its primary PGs; with the flag below the difference is zero on every
-OSD.
+The numbers fit:
+
+- osd.0 was primary for 52 of its 108 PGs, 48 of them at the 1500 cap, so
+  about 72000 extra dups; 150000 + 72000 is the 220000 counted.
+- On `main` with the default 3000 (§15.9) the mempool's dups per PG climbed
+  to 3600–4100 and fell by 1200–1500 at every OSD restart, when the projected
+  logs start empty.
+- A direct check there: after 15 minutes of writes on a new cluster each
+  OSD's mempool held 77000–130000 more dups than the logs of its PG
+  instances, within 0.5 % of Σ min(writes, 3000) over its primary PGs. With
+  the flag below the difference is zero on every OSD.
 
 The cost is up to `osd_pg_log_dups_tracked` × 178 bytes per primary PG,
 0.5 MiB at 3000: 20–50 MiB per OSD at 43–100 primary PGs. The fix is a flag
@@ -2493,13 +2580,17 @@ Not measured, and worth a look: BlueStore's write throttles
 ### 15.9 The same on upstream `main`
 
 The build above carries two open PRs. To see what in §15 depends on them,
-every experiment was run again on plain `main` (dc7b747c37c, 2026-10-28)
-with the same VM and script. Two things differ. Without #72964 the
-defaults apply: a 1 GiB WAL cap, 300000 log entries per OSD and 3000 dups
-per PG. And osd.3 runs on vdc instead of sdb: virtio, rotational, so still
-BlueStore's HDD mode, but 9300 raw 4K writes/s against sdb's 822, so sdb
-no longer bounds the cluster (what does: the write-rate note at the end;
-`main` also lacks #73018, which only matters for the recovery arm, below).
+every experiment was run again on plain `main` (dc7b747c37c, 2026-10-28) with
+the same VM and script. Two things differ:
+
+- **Defaults.** Without #72964 the defaults apply: a 1 GiB WAL cap, 300000
+  log entries per OSD and 3000 dups per PG.
+- **osd.3's disk.** It runs on vdc instead of sdb: virtio, rotational, so
+  still BlueStore's HDD mode, but 9300 raw 4K writes/s against sdb's 822. So
+  sdb no longer bounds the cluster; what does is in the write-rate note at
+  the end.
+
+`main` also lacks #73018, which only matters for the recovery arm, below.
 
 **Memtables** (§15.3.3, §15.3.6). Mean / max in MiB for the SSD OSDs and for
 osd.3; "flushed" is bytes per transaction written by the flushes.
@@ -2514,39 +2605,62 @@ osd.3; "flushed" is bytes per transaction written by the flushes.
 | control, new cluster | 341; peak 362–378; 768, still growing at 20 min | 686; peak 533–610; 785 at 20 min |
 
 The peaks of the two new clusters add the pg log's growth back, as in
-§15.3.6. What holds: the peak follows the WAL cap (about 0.5× at 1 GiB on
-the SSD OSDs, 1.1× at 256 and 128 MiB), osd.3's `L` family takes it to
-0.9× of the cap, the WriteBufferManager never fires (686–868 MiB against
-its 256 MiB), and merge count 2 holds the memtables under 135 MiB. What
-differs: the 1 GiB cap costs 40–110 MiB more per SSD OSD and 170 MiB more
-on osd.3 than the 724 MiB of #72964; and at the same cap of 256 or 128 MiB
-the flushes wrote 3–5× more per transaction. The one input to RocksDB that
-changed is the pg log: twice the entries and dups in the `P` family, which
-keeps 29–58 % of what it flushes. I did not take that apart.
+§15.3.6.
+
+What holds:
+
+- The peak follows the WAL cap: about 0.5× at 1 GiB on the SSD OSDs, 1.1× at
+  256 and 128 MiB.
+- osd.3's `L` family takes it to 0.9× of the cap.
+- The WriteBufferManager never fires (686–868 MiB against its 256 MiB).
+- Merge count 2 holds the memtables under 135 MiB.
+
+What differs:
+
+- The 1 GiB cap costs 40–110 MiB more per SSD OSD and 170 MiB more on osd.3
+  than the 724 MiB of #72964.
+- At the same cap of 256 or 128 MiB the flushes wrote 3–5× more per
+  transaction.
+
+The one input to RocksDB that changed is the pg log: twice the entries and
+dups in the `P` family, which keeps 29–58 % of what it flushes. I did not
+take that apart.
 
 Order matters at the 1 GiB cap. Four 20-minute passes on one cluster and
-image, at 1 GiB, 1 GiB, 256 MiB and 1 GiB, peaked at 447–653, 584–736,
-270–279 and 707–888 MiB (596, 1190, 1116 and 1133 IOPS; peaks corrected
-for the pg log as in §15.3.6). A 256 MiB cap holds whatever came before;
-at 1 GiB the peak depends on what the pass writes, and the `default` row
-above, a first pass, is its low end: without the discards of the write-rate
-note below, a first pass at 1 GiB ran at 1226–1318 IOPS and peaked at
-500–634 / 732–786 MiB.
+image:
 
-**Pg log** (§15.5). 779–786 bytes per entry and 175–178 per dup on `main`,
-against 782–789 and 175–181. At the default target each OSD held
-248000–317000 entries. An offline dump of osd.0 after a 20-minute write run
-on a new cluster (`ceph-objectstore-tool --op log` on its 109 PGs) shows no
-PG above 3000 dups on disk, primary or replica: primaries, whose logs sit at
-the 2770-entry target, hold a median of 400 dups; replicas of the OSDs with
-more PGs, and so shorter logs, hold a median of 1100. In memory, by the
-mempool's count, the dups per PG instance climbed to 3600–4100 during the
-write arms and fell by 1200–1500 at every OSD restart: the primaries'
-projected logs of §15.5, which start empty. The A/B of §15.5's flag, 15
-minutes of writes on a new cluster each: stock, the mempool's dups
-exceeded the PG instances' logs by 77000–130000 per OSD (13–22 MiB at
-178 bytes), within 0.5 % of Σ min(writes, 3000) over the OSD's primaries;
-patched, by zero on all four OSDs.
+| Pass | WAL cap | Peak (MiB) | IOPS |
+|---|---|---|---|
+| 1 | 1 GiB | 447–653 | 596 |
+| 2 | 1 GiB | 584–736 | 1190 |
+| 3 | 256 MiB | 270–279 | 1116 |
+| 4 | 1 GiB | 707–888 | 1133 |
+
+Peaks are corrected for the pg log as in §15.3.6.
+
+- A 256 MiB cap holds whatever came before.
+- At 1 GiB the peak depends on what the pass writes, and the `default` row
+  above, a first pass, is its low end. Without the discards of the write-rate
+  note below, a first pass at 1 GiB ran at 1226–1318 IOPS and peaked at
+  500–634 / 732–786 MiB.
+
+**Pg log** (§15.5).
+
+- **Per-item cost.** 779–786 bytes per entry and 175–178 per dup on `main`,
+  against 782–789 and 175–181.
+- **Entries.** At the default target each OSD held 248000–317000 entries.
+- **Dups on disk.** An offline dump of osd.0 after a 20-minute write run on a
+  new cluster (`ceph-objectstore-tool --op log` on its 109 PGs) shows no PG
+  above 3000 dups on disk, primary or replica. Primaries, whose logs sit at
+  the 2770-entry target, hold a median of 400 dups; replicas of the OSDs with
+  more PGs, and so shorter logs, hold a median of 1100.
+- **Dups in memory.** By the mempool's count, the dups per PG instance
+  climbed to 3600–4100 during the write arms and fell by 1200–1500 at every
+  OSD restart: the primaries' projected logs of §15.5, which start empty.
+- **The A/B of §15.5's flag**, 15 minutes of writes on a new cluster each.
+  Stock: the mempool's dups exceeded the PG instances' logs by 77000–130000
+  per OSD (13–22 MiB at 178 bytes), within 0.5 % of Σ min(writes, 3000) over
+  the OSD's primaries. Patched: by zero on all four OSDs.
 
 **Recovery** (§15.4). Without #73018 the data cache holds less, so the
 1 GiB hot set never fit: 38–68 % hits before recovery against 96–98 % in
@@ -2571,45 +2685,63 @@ Still nothing to gain.
 
 **Write rate.** Every new cluster wrote its first pass after the fill at
 596–686 IOPS; later passes over the same image ran at 917–1190, on both
-builds far below the SSDs. mclock is not it: osd.3's startup bench
-(5500–9150 IOPS) falls outside the 50–500 IOPS window for a rotational
-disk, so its capacity stays at the 315 fallback, but the balanced profile
-does not cap client ops, and a cluster with that capacity set to 5000
-wrote its first pass at 650. RocksDB is not it: `kv_sync_lat` stayed at
-1–5 ms. The counters point at the kv_finalize thread, which finishes every
-transaction: on one OSD per run its batch latency (`kv_final_lat`) ran at
-70–800 ms, and every transaction's `state_kv_commiting_lat` with it. It
-was discarding. `memopt.sh` sets `bdev_enable_discard = true` to keep the
-VM's thin disks small, and with the default `bdev_async_discard_threads =
-0`,
-[`_txc_release_alloc`](https://github.com/ceph/ceph/blob/dc7b747c37c/src/os/bluestore/BlueStore.cc#L11523)
-→ [`KernelDevice::try_discard`](https://github.com/ceph/ceph/blob/dc7b747c37c/src/blk/kernel/KernelDevice.cc#L934)
-issues one synchronous `BLKDISCARD` per transaction (each 4K overwrite
-frees the 4K it replaces) from that thread. On c28's virtual disks a
-discard takes 1–2.7 ms, so the OSD with the slowest one tops out at
-370–500 transactions/s: sda at 2.7 ms on the first pass after a fill (96 %
-busy at 357 txc/s, the cluster at 600 IOPS), 1.0 ms afterwards; nvme0n1 at
-2 ms throughout, the limit once sda is cheap (92 % busy at 484 txc/s, the
-cluster at 1100–1190). Why sda's discards get cheaper after the first pass
-I did not pursue. On the §15 build the same discards cost 0.4–1.1 ms and
-sdb capped the cluster first: osd.3's finalize batches of 290–720 ms there
-were `deferred_try_submit` waiting on the disk. The A/B, a new cluster
-and a first pass each: discard off, 1226 IOPS; discard on with one async
-thread, 1318; finalize batches of 0.1–0.5 ms on every OSD, and the thread
-kept up (646000 discards on osd.0 in 20 minutes, used space unchanged).
-The upstream default is off; with it on, set the threads (a pool since
-[PR #55469](https://github.com/ceph/ceph/pull/55469), 2024, after
-ceph-users reports of exactly this cost), and know that freed space
-reaches the allocator only when its discard completes.
+builds far below the SSDs.
+
+What it is not:
+
+| Suspect | Why it is ruled out |
+|---|---|
+| mclock | osd.3's startup bench (5500–9150 IOPS) falls outside the 50–500 IOPS window for a rotational disk, so its capacity stays at the 315 fallback. But the balanced profile does not cap client ops, and a cluster with that capacity set to 5000 wrote its first pass at 650. |
+| RocksDB | `kv_sync_lat` stayed at 1–5 ms. |
+
+What it is: **synchronous discards on the kv_finalize thread**, which
+finishes every transaction.
+
+- On one OSD per run its batch latency (`kv_final_lat`) ran at 70–800 ms, and
+  every transaction's `state_kv_commiting_lat` with it.
+- `memopt.sh` sets `bdev_enable_discard = true` to keep the VM's thin disks
+  small. With the default `bdev_async_discard_threads = 0`, [`_txc_release_alloc`](https://github.com/ceph/ceph/blob/dc7b747c37c/src/os/bluestore/BlueStore.cc#L11523) → [`KernelDevice::try_discard`](https://github.com/ceph/ceph/blob/dc7b747c37c/src/blk/kernel/KernelDevice.cc#L934)
+  issues one synchronous `BLKDISCARD` per transaction from that thread (each
+  4K overwrite frees the 4K it replaces).
+- On c28's virtual disks a discard takes 1–2.7 ms, so the OSD with the
+  slowest one tops out at 370–500 transactions/s.
+
+| Disk | Discard time | Effect |
+|---|---|---|
+| sda | 2.7 ms on the first pass after a fill, 1.0 ms afterwards | 96 % busy at 357 txc/s, the cluster at 600 IOPS |
+| nvme0n1 | 2 ms throughout | the limit once sda is cheap: 92 % busy at 484 txc/s, the cluster at 1100–1190 |
+
+Why sda's discards get cheaper after the first pass I did not pursue.
+
+On the §15 build the same discards cost 0.4–1.1 ms and sdb capped the cluster
+first: osd.3's finalize batches of 290–720 ms there were
+`deferred_try_submit` waiting on the disk.
+
+The A/B, a new cluster and a first pass each:
+
+| Setting | IOPS |
+|---|---|
+| discard off | 1226 |
+| discard on with one async thread | 1318 |
+
+Finalize batches took 0.1–0.5 ms on every OSD, and the thread kept up (646000
+discards on osd.0 in 20 minutes, used space unchanged).
+
+Take away: the upstream default is off. With it on, set the threads (a pool
+since [PR #55469](https://github.com/ceph/ceph/pull/55469), 2024, after ceph-users reports of exactly this cost), and know
+that freed space reaches the allocator only when its discard completes.
 
 ## 16. Every allocation of one I/O, end to end
 
 **Summary.** I traced every heap allocation that one 4 MiB I/O causes, in
-every process on its path. Uprobes on the allocator record the size, the
-pointer and the call stack of each allocation. The workloads are an RBD
-write and read (librbd), an S3 PUT and GET (RGW), the recovery of one
-object, and a deep and a shallow scrub of its PG. §16.1 shows the results;
-§16.7 lists the changes they suggest.
+every process on its path.
+
+- **Method:** uprobes on the allocator record the size, the pointer and the
+  call stack of each allocation.
+- **Workloads:** an RBD write and read (librbd), an S3 PUT and GET (RGW), the
+  recovery of one object, and a deep and a shallow scrub of its PG.
+- **Where to look:** §16.1 shows the results; §16.7 lists the changes they
+  suggest.
 
 ### 16.1 The results in one view
 
@@ -2756,12 +2888,16 @@ memtrace.sh report results/rbd-<time> --top 20 --stacks 8 [--context scrub]
 
 ### 16.3 RBD: a 4 MiB write and read
 
-The image's object 0 maps to PG 6.9 (osd.3, osd.1, osd.2). Its object-map
-object is in PG 6.4, on the same three OSDs and also with osd.3 as primary.
-So osd.3 is the primary for both the object-map update and the data write. The client is
-[`rbdop`]({{ site.baseurl }}/code/ceph/rbdop.c). It opens the image, takes
-the exclusive lock with a 4 KiB write to the last object, then runs the
-traced ops with `rbd_write()` + `rbd_flush()` and `rbd_read()`.
+Where the objects live:
+
+- The image's object 0 maps to PG 6.9 (osd.3, osd.1, osd.2).
+- Its object-map object is in PG 6.4, on the same three OSDs and also with
+  osd.3 as primary.
+- So osd.3 is the primary for both the object-map update and the data write.
+
+The client is [`rbdop`]({{ site.baseurl }}/code/ceph/rbdop.c). It opens the image, takes the exclusive lock with a 4 KiB
+write to the last object, then runs the traced ops with `rbd_write()` +
+`rbd_flush()` and `rbd_read()`.
 
 Cells are allocations / bytes. In parentheses: what is still held at the
 end of the window.
@@ -3048,23 +3184,30 @@ Tracing allocations in a build without frame pointers, in short:
 
 ## 17. A case: a cache that can use its budget takes more of it
 
-Section 13.4 let the data cache shards follow the data
-([PR #73018](https://github.com/ceph/ceph/pull/73018)). In review, Adam
-Kupczyk predicted a side effect: once the data cache can fill its budget,
-"this cache would asymptotically adapt to the load in the shards and in
-long term will drain other caches from space". He asked for an on/off
-option. The option is there (`bluestore_cache_data_shard_weighted`, default
-true). This section shows the effect he predicted, with the autotuner's own
-calls traced while the option is switched on and off under load.
+Section 13.4 let the data cache shards follow the data ([PR #73018](https://github.com/ceph/ceph/pull/73018)).
+
+- **The prediction.** In review, Adam Kupczyk predicted a side effect: once
+  the data cache can fill its budget, "this cache would asymptotically adapt
+  to the load in the shards and in long term will drain other caches from
+  space".
+- **The option.** He asked for an on/off option. The option is there
+  (`bluestore_cache_data_shard_weighted`, default true).
+- **This section** shows the effect he predicted, with the autotuner's own
+  calls traced while the option is switched on and off under load.
 
 ### 17.1 The claim, and why the autotuner is in it
 
 The patch only changes how `data_alloc` is split among the 32 shards; the
 limits still add up to `data_alloc`. So why would any other cache notice?
-Because `data_alloc` is not a setting. It is what the autotuner committed
-to the data cache at its last `balance()`, and the autotuner's input is how
-many bytes the cache holds. The split decides how many bytes the cache can
-hold. That closes a loop.
+
+Because `data_alloc` is not a setting:
+
+1. It is what the autotuner committed to the data cache at its last
+   `balance()`.
+2. The autotuner's input is how many bytes the cache holds.
+3. The split decides how many bytes the cache can hold.
+
+That closes a loop.
 
 Two quantities run through it, both for the data cache of one OSD:
 
@@ -3077,8 +3220,9 @@ Two quantities run through it, both for the data cache of one OSD:
   tables below "data committed". D is a budget: nothing is allocated when
   it changes.
 - **H, the bytes held**: what the shards actually hold, the sum of
-  `buffer_bytes` over the 32 shards, which is also the sum of the data
-  cache's age bins. H is what the cache asks the autotuner for at the next
+  `buffer_bytes` over the 32 shards. It is also the sum of the data cache's
+  age bins as long as no buffer is older than the last bin (12 minutes);
+  older buffers are requested at `LAST` (§18.2). H is what the cache asks the autotuner for at the next
   `balance()`, so it is the input that produces the next D. In the log it
   is `data_used`, in the tables "data held".
 
@@ -3101,12 +3245,13 @@ flowchart LR
 | the unused 0.53 D | leftover, split 30/30/4/36 between meta, kv, kv_onode and data (this test's ratios) | gone | [`balance_priority()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L398), the `LAST` branch: the fair share by ratio |
 | D next round | 0.47 D + 64 MiB + share of leftover: a fixed point (128 MiB here) | D + 64 MiB + share of leftover: grows | [`balance()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L275) sums the grants, [`get_chunk()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L33) adds the headroom in [`commit_cache_size()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2665), and the next `_resize_shards()` reads it back with [`get_committed_size()`](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2670) |
 
-With the even split the loop has a brake: what the empty shards strand is
-handed back every round, and meta and kv live on it. With the weighted
-split the brake is gone, and D grows every 5 s until the data working set
-is cached or memory runs out at some age priority (§6.2). That is the
-"asymptotic" adaptation and the "drain". Both are real. The rest of this
-section measures how far they go and what stops them.
+| Split | What happens |
+|---|---|
+| Even | The loop has a brake: what the empty shards strand is handed back every round, and meta and kv live on it. |
+| Weighted | The brake is gone, and D grows every 5 s until the data working set is cached or memory runs out at some age priority (§6.2). |
+
+That is the "asymptotic" adaptation and the "drain". Both are real. The rest
+of this section measures how far they go and what stops them.
 
 ### 17.2 The test
 
@@ -3118,7 +3263,7 @@ section measures how far they go and what stops them.
 | Memory | `osd_memory_target` 2 GiB, `osd_memory_base` 256 MiB, meta and kv ratios 0.30 (so data gets 36 % of the leftover), the §13 settings |
 | Data load | fio 4K random reads, 4 jobs x queue depth 8, over a 3 GiB hot region of a 4 GiB krbd image |
 | Run 1, dense | image in a pool of 128 PGs: 64 per OSD, every one of the 32 data shards has PGs. Metadata load: `rados bench rand`, 16 threads, over 2.1 M 4 KiB objects (pool `smallobj`, 128 PGs); these reads also put the objects' data in the data cache. |
-| Run 2, sparse | image in a pool of 32 PGs: 16 per OSD, 15 and 17 of the 32 data shards have no PG of it. Metadata load: random `stat` of the same 2.1 M objects, 32 in flight, about 18,000 per second alongside the fio load ([`statload.py`]({{ site.baseurl }}/code/ceph/statload.py)); a stat reads the onode and RocksDB, never the data, so those shards stay empty. |
+| Run 2, sparse | image in a pool of 32 PGs: 17 on osd.0 and 15 on osd.1, so 15 and 17 of the 32 data shards have no PG of it. Metadata load: random `stat` of the same 2.1 M objects, 32 in flight, about 18,000 per second alongside the fio load ([`statload.py`]({{ site.baseurl }}/code/ceph/statload.py)); a stat reads the onode and RocksDB, never the data, so those shards stay empty. |
 | Timeline | 1080 s of both loads. The option is off for 360 s, switched on at runtime for 360 s, switched off for 360 s. No restart, so the caches carry their contents across each switch. |
 
 What is traced, with bpftrace uprobes on the OSD binary (the probes are
@@ -3152,18 +3297,21 @@ over all shards, every shard sits at its limit under the even split:
 | off | osd.0 | 642 MiB | 645 MiB | 32 of 32 | 205 MiB | 136 MiB | 253 k | 17 % | 35,090 | 11,970 |
 | off | osd.1 | 931 MiB | 924 MiB | 32 of 32 | 162 MiB | 128 MiB | 168 k | 31 % | | |
 
-Held equals committed in every phase, so the request equals the
-budget, and the weighted limits come out even (a full shard holding its
-even share is the fixed point of §13.4). The data cache is already at the
-point the drain would lead to: it took what age priority gives it, and the
-leftover at `LAST` is zero on both OSDs. The switch moves nothing, within
-the drift of the run. This is the brake-less loop in its end state, and it
-is where stock already is whenever the shards are dense.
+- **Held equals committed in every phase**, so the request equals the budget,
+  and the weighted limits come out even (a full shard holding its even share
+  is the fixed point of §13.4).
+- The data cache is already at the point the drain would lead to: it took
+  what age priority gives it, and the leftover at `LAST` is zero on both
+  OSDs.
+- The switch moves nothing, within the drift of the run.
+
+Take away: this is the brake-less loop in its end state, and it is where
+stock already is whenever the shards are dense.
 
 ### 17.4 Run 2: the drain, one balance at a time
 
-With 16 PGs of the image per OSD, 15 shards of osd.1 hold data and 17
-hold none. Under the even split each of the 15 is capped at 4 MiB, so the
+With 15 PGs of the image on osd.1, 15 of its shards hold data and 17 hold
+none. Under the even split each of the 15 is capped at 4 MiB, so the
 cache holds 60 MiB of a 128 MiB commit, and the commit is the floor the
 headroom sets (§6.3). This is the stranded state of §13.3 in miniature.
 
@@ -3241,13 +3389,14 @@ counters from `perf dump`):
 | on | meta | 4/4 | 6/6 | 23/23 | 89/89 | 0/0 | 0/0 | 0/0 |
 | on | kv | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 |
 
-With the option off, the data cache's bins are tiny because its shards are
-capped, and meta is funded down to `PRI6`, bins up to 12 minutes old. With it
-on, the data cache's bins hold 452 MiB and memory runs out while `PRI4` (6
-to 24 s) is being served: data gets 175 of the 209 it asked for there, and
-nothing older than 24 s is funded for anyone. The `LAST` row shows the leftover share of
-§6.2: zero in both phases. There is no spare memory in this OSD; every
-byte the data cache gains, another cache loses.
+| Option | Data cache's bins | How far the age priorities are funded |
+|---|---|---|
+| off | tiny, because its shards are capped | meta is funded down to `PRI6`, bins up to 12 minutes old |
+| on | 452 MiB | memory runs out while `PRI4` (6 to 24 s) is being served: data gets 175 of the 209 it asked for there, and nothing older than 24 s is funded for anyone |
+
+The `LAST` row shows the leftover share of §6.2: zero in both phases. There
+is no spare memory in this OSD; **every byte the data cache gains, another
+cache loses**.
 
 The onode cache's request also shrinks with its size. The stat storm
 cycles through whatever onodes are cached every few seconds, so all of
@@ -3268,7 +3417,8 @@ Per data shard of each OSD, from the `_trim_to()` probe, MiB:
 | off | osd.0 | 17 of 32 | 140 | 74 | 4 | 4 | 140 | 66 |
 | off | osd.1 | 15 of 32 | 128 | 60 | 4 | 4 | 128 | 68 |
 
-The limits sum to the commit in every phase, as the patch promises. What
+The limits sum to the commit, as the patch promises, in every row but one
+(osd.1 with the option on: 492 against 480). What
 changes is how much of that sum can be used: 47 to 53 % with the even split, 90
 to 96 % with the weighted one. The empty shards keep the 1/8 floor (1 to 2
 MiB) and nothing else.
@@ -3286,18 +3436,32 @@ Means over the last two minutes of each phase:
 | off | osd.0 | 74 MiB | 519 k | 79 % | 3 % | 24,846 | 18,604 |
 | off | osd.1 | 60 MiB | 510 k | 89 % | 3 % | | |
 
-The caches moved as predicted: the data cache held three and a half to
-seven times more and its hit rate went from 3 % to 12 to 21 %; the onode cache lost
-half to 60 % of its onodes and 3 to 10 points of hit rate. Throughput did
-not follow. The lower numbers of the first phase come from a dip that hit
-both loads together at the end of that phase, and the third phase has a
-smaller one at its 120 s mark: the virtual disk, not the caches. Outside
-those minutes, fio ran at 21,000 to 25,500 IOPS and the stats at 17,700
-to 19,000 per second in all three phases. On this VM the virtual disks sit
-behind the hypervisor's cache, so a miss costs little on either side. On the slower disks of the §13 cluster the same
-trade cost small-object reads 13 % (PR #73018 discussion) and on an NVMe
-OSD it gained 7 %: which side wins depends on which bytes are worth more,
-and that is what the option is for.
+The caches moved as predicted:
+
+| Cache | Change |
+|---|---|
+| data | held three and a half to seven times more; its hit rate went from 3 % to 12 to 21 % |
+| onode | lost half to 60 % of its onodes and 3 to 10 points of hit rate |
+
+**Throughput did not follow.**
+
+- The lower numbers of the first phase come from a dip that hit both loads
+  together at the end of that phase, and the third phase has a smaller one at
+  its 120 s mark: the virtual disk, not the caches.
+- Outside those minutes, fio ran at 21,000 to 25,500 IOPS and the stats at
+  17,700 to 19,000 per second in all three phases.
+- On this VM the virtual disks sit behind the hypervisor's cache, so a miss
+  costs little on either side.
+
+On other hardware the same trade does show:
+
+| Disks | Effect |
+|---|---|
+| the slower disks of the §13 cluster | cost small-object reads 13 % (PR #73018 discussion) |
+| an NVMe OSD | gained 7 % |
+
+Which side wins depends on which bytes are worth more, and that is what the
+option is for.
 
 ### 17.8 What bounds the drain
 
@@ -3310,21 +3474,28 @@ trace shows three stops.
 | Age before ratio | `balance_priority()` serves `PRI1` of every cache before `PRI2` of any | every cache kept its bins under 6 s in full and its 6 to 24 s bin in part; everything older went unfunded, and that is where meta's and kv_onode's memory was |
 | The memory target | `tune_memory()` shrinks the pool when mapped memory exceeds the target | the pool fell from 1485 to 645 MiB and recovered to 929; the data cache ended at 476 MiB, not at the 1485 the pool had |
 
-So the end state is not "the data cache has everything". It is "the data
-cache has what its young bins hold, the other caches keep their young
-bins, and the old bins of everyone are gone". That is what the autotuner
-does for any cache that can use its budget; the patch only lets the data
-cache be one of them. Whether that is the right split for a given OSD
-depends on the workload, which is why `bluestore_cache_data_shard_weighted`
-exists.
+So the end state is not "the data cache has everything". It is:
 
-Two things the comment got wrong, for the record. The tuner does not
-redistribute a cache's "unutilized budget" back to it in proportion; it
-rebuilds every grant from zero each round, and the ratios only touch the
-leftover, which was zero here. And a weighted split cannot freeze at an
-uneven state while every shard is full: a full shard below its even share
-always has limit > held, so it grows at the next trim, and the only fixed
-point with all shards full is the even split (§13.4, and run 1).
+- the data cache has what its young bins hold,
+- the other caches keep their young bins,
+- the old bins of everyone are gone.
+
+That is what the autotuner does for any cache that can use its budget; the
+patch only lets the data cache be one of them. Whether that is the right
+split for a given OSD depends on the workload, which is why
+`bluestore_cache_data_shard_weighted` exists.
+
+Two things the comment got wrong, for the record:
+
+- **No proportional hand-back.** The tuner does not redistribute a cache's
+  "unutilized budget" back to it in proportion; it rebuilds every grant from
+  zero at each `balance()`. The ratios only split memory when the caches at
+  one priority together ask for more than is left (`PRI4` here, §17.5), and
+  split the leftover at `LAST`, which was zero here.
+- **No frozen uneven split.** A weighted split cannot freeze at an uneven
+  state while every shard is full: a full shard below its even share always
+  has limit > held, so it grows at the next trim, and the only fixed point
+  with all shards full is the even split (§13.4, and run 1).
 
 ### 17.9 Takeaways
 
@@ -3341,7 +3512,8 @@ point with all shards full is the even split (§13.4, and run 1).
   that starts to use a budget it had only on paper can push the OSD over
   its target, and the tuner then cuts every cache for minutes.
 - The runtime option makes the trade reversible: switching it off returned
-  every cache to its previous size within two minutes.
+  kv_onode and the pool to their previous size within a minute, and the
+  onode cache within five (§17.4).
 
 Scripts: [`drainrun.sh`]({{ site.baseurl }}/code/ceph/drainrun.sh) (the
 run), [`drain-probes.sh`]({{ site.baseurl }}/code/ceph/drain-probes.sh)
@@ -3353,11 +3525,14 @@ run), [`drain-probes.sh`]({{ site.baseurl }}/code/ceph/drain-probes.sh)
 
 Step 6 of §6.2 describes a bug: what the rounds grant at `LAST` is
 overwritten, and those bytes belong to no cache.
-[PR #73570](https://github.com/ceph/ceph/pull/73570) fixes it by keeping
-the grant. In review, Adam Kupczyk proposed a smaller fix: "this block
-should be executed only when `pri != LAST`", that is, skip the rounds at
-`LAST` and split everything by ratio. Both stop the loss. They differ in
-one thing, and this section measures it. The PR is still under review.
+
+| Fix | What it does |
+|---|---|
+| [PR #73570](https://github.com/ceph/ceph/pull/73570) | Keeps the grant. |
+| Adam Kupczyk's proposal in review | "this block should be executed only when `pri != LAST`", that is, skip the rounds at `LAST` and split everything by ratio. |
+
+Both stop the loss. They differ in one thing, and this section measures it.
+The PR is still under review.
 
 ### 18.1 The case in one view
 
@@ -3532,13 +3707,15 @@ It says two things.
 | Says | "For other priorities, loop until caches are satisfied"; "If this is the last priority, divide up any remaining memory based solely on the ratios" | an explicit `LAST` case in both `request_cache_bytes()` implementations |
 | Agrees with | Adam's variant | the PR |
 
-Before age binning nothing asked at `LAST`: a BlueStore cache asked for
-everything it held at PRI1. The rounds were never guarded against `LAST`,
-but they did nothing there, so `set_cache_bytes` was harmless. Age binning
-moved the old part of each request to `LAST` and left `balance_priority()`
-as it was. That mismatch is the bug, and the code does not say which side
-was meant to give way. With Adam's variant the two `LAST` cases in the
-caches are never called.
+1. **Before age binning** nothing asked at `LAST`: a BlueStore cache asked
+   for everything it held at PRI1. The rounds were never guarded against
+   `LAST`, but they did nothing there, so `set_cache_bytes` was harmless.
+2. **Age binning** moved the old part of each request to `LAST` and left
+   `balance_priority()` as it was.
+
+That mismatch is the bug, and the code does not say which side was meant to
+give way. With Adam's variant the two `LAST` cases in the caches are never
+called.
 
 ### 18.7 Takeaways
 
