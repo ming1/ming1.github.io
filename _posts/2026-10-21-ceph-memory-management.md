@@ -704,6 +704,39 @@ The per-shard details:
 
 ## 8. Inside the caches
 
+The tuner gives no cache a rank of its own. A cache's priority is the set
+of levels its age bins fill (§6.1), so this table turns §6.1 around and shows
+one cache per row, at the defaults.
+
+| Cache | Holds | `PRI0` | Age levels | `LAST` | Ratio |
+|---|---|---|---|---|---|
+| `kv` | RocksDB blocks, all column families but the onode one | high-priority pool | `PRI1`–`PRI6`: up to 1, 2, 6, 24, 120, 720 s old | older than 720 s | 0.45 |
+| `meta` | decoded onodes | nothing | `PRI1`–`PRI6`, same ages | older than 720 s | 0.45 |
+| `data` | object data buffers | nothing | `PRI1`–`PRI6`, same ages | older than 720 s | 0.06 |
+| `kv_onode` | RocksDB blocks of the onode column family | high-priority pool | `PRI10` only: everything up to 720 s old | older than 720 s | 0.04 |
+
+Read as an order of service, first to last:
+
+| Order | Level | Who is served |
+|---|---|---|
+| 1 | `PRI0` | The high-priority pools of `kv` and `kv_onode`; at the defaults that is their 64 MiB minimum each (§8.3). |
+| 2 | `PRI1`–`PRI6` | `kv`, `meta` and `data` together, youngest entries first. |
+| 3 | `PRI10` | The main content of `kv_onode`. |
+| 4 | `LAST` | Entries of all four older than 720 s (§18). |
+
+Take away: `kv`, `meta` and `data` have the same priorities and differ only
+in ratio, and the ratio matters only at the level where memory runs out and
+at `LAST`. `kv_onode` is placed behind them by its age bins; a likely reason
+is that an onode held in the meta cache makes its RocksDB block a second
+copy. Moving the `720` to an earlier position in
+`bluestore_cache_age_bins_kv_onode` would put it level with the others.
+
+Within one level no cache is served before another. The manager keeps the
+caches in an unordered map and visits them in hash order, but every share in
+a round is computed from the same remaining memory, which is reduced only
+after the round (§6.2). The visiting order changes nothing but a few bytes
+of rounding.
+
 Each cache below ends with the call stacks that allocate and free its
 entries, recorded on a live OSD: ceph `21.3.0-2868-gba165903a5a`
 (RelWithDebInfo, vstart, four OSDs, `osd_memory_target` = 1 GiB, so the
