@@ -224,7 +224,7 @@ The whole design in one picture:
  │                                                  │ used in two         │
  │                                                  ▼ later age bins      │
  │                                             LOW-PRI POOL (main)        │
- │  index and filter blocks ─────────────────► HIGH-PRI POOL              │
+ │  Priority::HIGH blocks (opt-in, §4.4) ────► HIGH-PRI POOL              │
  └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -358,14 +358,30 @@ at the old end:
  lru_.next (evicted first)                                        lru_.prev
  ┌─────────────────────┬─────────────────────────────┬─────────────────────┐
  │ PROBATION           │ LOW-PRI POOL (main)         │ HIGH-PRI POOL       │
- │ used once so far    │ used in two later bins      │ index, filter       │
- │ ≤ 10% of capacity   │                             │ blocks              │
- │ NOT in the age bins │ in the age bins             │ counted at PRI0,    │
+ │ used once so far    │ used in two later bins      │ index and filter    │
+ │ ≤ 10% of capacity   │                             │ blocks, only if     │
+ │ NOT in the age bins │ in the age bins             │ _with_high_priority │
+ │                     │                             │ (off by default);   │
+ │                     │                             │ counted at PRI0,    │
  │                     │                             │ not in the age bins │
  └─────────────────────┴─────────────────────────────┴─────────────────────┘
                      ▲                             ▲
               lru_probation_                 lru_low_pri_
 ```
+
+Index and filter blocks are the metadata blocks of each SST file. The
+filter block (a bloom filter) says whether a key may be in the file; the
+index block says which data block holds it. Every RocksDB get reads them
+before any data block.
+
+| Option | Default | Effect |
+|---|---|---|
+| `rocksdb_cache_index_and_filter_blocks` | true | they live in the block cache, next to data blocks |
+| `rocksdb_cache_index_and_filter_blocks_with_high_priority` | false | only when true does RocksDB insert them as `Priority::HIGH`, into the high-pri pool |
+
+So on a stock OSD the high-pri pool is empty, and index and filter blocks go
+through probation like data blocks. A hot one is used in many age bins and
+is promoted within seconds.
 
 The key point: probation's bytes are **not in the age bins**. The tuner sees
 them at its lowest priority and does not grow the cache for them. In scrub
@@ -392,7 +408,7 @@ A block's life:
 
 | Rule | What happens |
 |---|---|
-| Some blocks skip probation | high-priority blocks, blocks larger than the share, everything at ratio 0 |
+| Some blocks skip probation | high-priority blocks (index and filter blocks, only with `..._with_high_priority` set), blocks larger than the share, everything at ratio 0 |
 | Trimmed outside the tuner's 5 s balance | `MaintainProbationSize()` evicts probation's oldest while it is over its share: on every release, on an insert without a handle, on a capacity cut |
 | Newcomers keep half the share | cache full and probation below half its share: the main pool's oldest goes instead. Otherwise a full main pool would evict every newcomer before its second use |
 | One eviction on overflow | a new block that overflows the share anyway evicts the oldest probation block, once |
