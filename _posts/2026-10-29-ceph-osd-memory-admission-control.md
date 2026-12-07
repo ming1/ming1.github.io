@@ -68,6 +68,8 @@ pair ran back to back (§5.1).
   (§5.7).
 - A pool flag for read-once RGW data takes every RGW phase under 1.7 GiB
   (§8).
+- A working set that shifts to new objects is admitted as fast as by a plain
+  LRU; an earlier version of the series kept it out (§6.6).
 
 ## 2. Terms
 
@@ -488,13 +490,15 @@ re-missed hot onode must prove itself again (§6.5):
 | Key | A 64-bit hash of the whole id (name, namespace, locator, pool, snap, hash, generation, shard). `std::hash<ghobject_t>` uses only the 32-bit placement hash, snap, generation and shard, so same-named objects of two pools would share it. A collision promotes a stranger; the LRU ages it out. |
 | Not remembered | probation's residue (a scan), deleted objects, evictions with admission off |
 
+A later commit also remembers what probation evicts (§6.6).
+
 ### 4.6 Why it holds up
 
 | What could go wrong | Guard |
 |---|---|
 | A fast scan flushes a newcomer before its second use | under budget, probation keeps the last four bins of arrivals, and at least 1024 per shard |
 | The scan's residue is protected over the hot set (§6) | arrivals counted in their own ring; over budget, promoted onodes come first |
-| A stale LRU keeps a shifted working set out | half of probation's share is kept for newcomers, over budget too |
+| A stale LRU keeps a shifted working set out | half of probation's share is kept for newcomers, over budget too; the keys probation evicts keep their credit (§6.6) |
 | A hot set larger than the budget churns through probation (§6.5) | the ghost list sends a re-missed onode straight to the LRU |
 | The tuner grows the cache for probation anyway | block probation is not binned, so the tuner ranks it last; onode probation is trimmed first, even under budget |
 | Nothing is ever promoted (bins not rotating) | admission is off unless the mempool thread rotates the bins |
@@ -913,6 +917,72 @@ osd.0's onode counters between the RBD phases:
 
 The fix is the ghost list (§4.5, commit 10). This RBD phase has not been
 re-run with it yet.
+
+### 6.6 A working set that shifts
+
+A later pass over the code found one more gap. No test above could show it:
+none moves the working set from one group of objects to another.
+
+```
+ shard at budget, LRU full of set A (no longer read):
+
+ ┌────────────── LRU: set A ──────────────┐   nothing ages it out
+ └────────────────────────────────────────┘
+ ┌ probation: 5% ┐ ◄── set B arrives, ten times larger than probation
+ └───────────────┘     each onode is pushed out before its second later use
+                        → B is never promoted, A keeps the cache
+```
+
+| Cause | Where |
+|---|---|
+| Beside a full LRU, probation keeps only half its share, 5% of the shard | `_trim_to()`: over budget, promoted onodes come first (§4.6) |
+| A use on probation does not move the onode in the FIFO | `_touch()` |
+| Promotion needs uses in two later bins, so one to two seconds on probation | §4.3 |
+| The ghost list remembers only what the LRU evicts | §4.5 |
+
+Test: one OSD, file-backed BlueStore, `osd_memory_target` 1.5 GiB, about
+120 thousand onodes cached. `rados bench rand`, 64 threads, 4 KiB objects.
+
+| Phase | What runs |
+|---|---|
+| A, 60 s | random reads over set A, 126 thousand objects: the LRU fills with A |
+| B, 120 s | random reads over set B, 52 thousand objects: the working set shifts |
+
+Onode misses per second in phase B. The OSD is restarted before each run,
+on the same stored objects:
+
+| Time in phase B | Series without the fix | Series with the fix | Ratio 0 (plain LRU) |
+|---|---:|---:|---:|
+| first 10 s | 10,974 | 9,151 | 4,816 |
+| 20 s | 13,325 | **1** | 7 |
+| 60 s | 14,093 | **0** | 0 |
+| 110 s | 13,292 | **0** | 0 |
+| On probation | 5,760, stuck at 5% | 0 | 0 |
+| Remembered keys | 38.7k | 60.1k | 0 |
+
+- Without the fix, set B misses for the whole phase. A plain LRU takes B in
+  within 10 seconds, so this was a regression.
+- With the fix, B is in as fast as with a plain LRU.
+
+The fix (`os/bluestore: remember the onodes probation evicts`, not in §10's
+list yet) extends the ghost list of §4.5:
+
+| Part | How it works |
+|---|---|
+| Second list | keys of the onodes probation evicts, with what each had earned: no later use, or one |
+| A miss on such a key | counts as a use, by §4.3's rule: back on probation with its credit, or to the LRU at its second later use |
+| A scan | its onodes are used in one or two bins, so they are still not promoted |
+| Expiry | credit older than the age bins is dropped: a scan that returns much later starts over |
+| Bound | each list holds at most as many keys as the shard holds onodes: two keys per cached onode |
+
+Limits of this test:
+
+- One run per build. The miss counts are clear-cut; read throughput varied
+  too much between runs to compare.
+- It is the worst case: a complete, sudden shift, read at full speed. A slow
+  or partial shift was not tested.
+- The cache is small. A larger cache has a larger probation, and needs a
+  proportionally larger and faster shift to show the problem.
 
 ## 7. Integration test: seven open PRs together
 
