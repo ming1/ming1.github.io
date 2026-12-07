@@ -598,7 +598,8 @@ Two things are new here. `LAST` is not a window but a remainder, served
 after every cache's every other level and then replaced by the ratio split
 above; the bytes its water-fill took from the pool are not re-granted, which
 is
-[tracker #82836]({{ site.baseurl }}/storage/ceph-tracker-notes#14-prioritycache--memory-granted-at-the-last-priority-is-taken-from-the-pool-but-credited-to-no-cache).
+[tracker #82836]({{ site.baseurl }}/storage/ceph-tracker-notes#14-prioritycache--memory-granted-at-the-last-priority-is-taken-from-the-pool-but-credited-to-no-cache);
+§7 measures it.
 And `-EOPNOTSUPP` at PRI0 says "this cache has no PRI0 class"; the RocksDB
 cache, which does, returns a real number there.
 
@@ -1370,7 +1371,220 @@ Reading the signals:
 
 ---
 
-## 7. References
+## 7. A case: who gets the memory at the last priority
+
+At `LAST`, `balance_priority()` overwrites what its rounds granted (§3.5),
+and those bytes belong to no cache
+([tracker #82836]({{ site.baseurl }}/storage/ceph-tracker-notes#14-prioritycache--memory-granted-at-the-last-priority-is-taken-from-the-pool-but-credited-to-no-cache)).
+
+| Fix | What it does |
+|---|---|
+| [PR #73570](https://github.com/ceph/ceph/pull/73570) | Keeps the grant. |
+| Adam Kupczyk's proposal in review | "this block should be executed only when `pri != LAST`", that is, skip the rounds at `LAST` and split everything by ratio. |
+
+Both stop the loss. They differ in one thing, and this section measures it.
+The PR is still under review.
+
+### 7.1 The case in one view
+
+At `LAST`, does a cache's request count?
+
+| | Rounds at `LAST` | Then | A request at `LAST` is |
+|---|---|---|---|
+| `main` | run | ratio share **overwrites** the grant | granted, then lost |
+| PR #73570 | run | ratio share is **added** to the grant | granted and kept |
+| Adam's variant | skipped | ratio share is set | never read |
+
+1. Since Cache Age Binning, every cache asks at `LAST` for the entries it
+   holds that are older than its last age bin (§7.2).
+2. On `main` that grant is erased: 193 to 241 MiB per OSD in this test
+   belonged to no cache (§7.4).
+3. The PR keeps the grant, so old entries stay when memory is left. Adam's
+   variant ignores the request, so a cache keeps old entries only up to its
+   ratio share (§7.3).
+4. With many small objects the old entries are onodes. The PR cut onode
+   misses by 62 %, Adam's variant by 15 % (§7.4).
+5. Adam's variant is simpler and matches the manager's own comments; the PR
+   matches what the caches ask for (§7.5, §7.6).
+
+### 7.2 What a cache asks for at `LAST`
+
+An entry whose age bin has shifted off the end (older than 12 minutes with
+the defaults, §4.4) is not evicted. It stays in the cache and is no longer
+counted in any bin. The request at `LAST` is everything held minus
+everything still in a bin
+([BlueStore.h:2618](https://github.com/ceph/ceph/blob/v21.3.0/src/os/bluestore/BlueStore.h#L2618);
+the RocksDB cache does the same in
+[BinnedLRUCache.cc:776](https://github.com/ceph/ceph/blob/v21.3.0/src/kv/rocksdb_cache/BinnedLRUCache.cc#L776)):
+
+```cpp
+case PriorityCache::Priority::LAST:
+  {
+    uint32_t max = get_bin_count();
+    int64_t request = _get_used_bytes() - _sum_bins(0, max);
+    return(request > assigned) ? request - assigned : 0;
+  }
+```
+
+Example: an onode cache holds 1000 MiB. Clients read a hot set; the rest
+was loaded an hour ago.
+
+| Last used | Bytes | Asked for at |
+|---|---|---|
+| under 1 s ago | 100 MiB | PRI1 |
+| 1 to 24 s ago | 150 MiB | PRI2 to PRI4 |
+| 24 s to 12 min ago | 250 MiB | PRI5, PRI6 |
+| an hour ago | 500 MiB | `LAST` |
+
+The 500 MiB at `LAST` are real onodes: a client that comes back to them
+gets a cache hit.
+
+### 7.3 The two fixes on one example
+
+The PR changes the `LAST` branch of
+[`balance_priority()`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L398):
+
+```diff
+-        it->second->set_cache_bytes(Priority::LAST, fair_share);
+-        total_assigned += fair_share;
++        if (fair_share > 0) {
++          it->second->add_cache_bytes(Priority::LAST, fair_share);
++          total_assigned += fair_share;
++        }
+```
+
+Adam's variant changes the loop condition instead and keeps
+`set_cache_bytes`:
+
+```diff
+-    while (!tmp_caches.empty() && ...
++    while (pri != Priority::LAST && !tmp_caches.empty() && ...
+```
+
+Take 600 MiB left at `LAST` and three caches with ratios 0.30 / 0.40 /
+0.30 (kv_onode left out to keep the numbers small):
+
+| MiB | onode | data | RocksDB | owned by no cache |
+|---|---|---|---|---|
+| asks for | 400 | 50 | 50 | |
+| `main` | 30 | 40 | 30 | 500 |
+| Adam's variant | 180 | 240 | 180 | 0 |
+| PR #73570 | 400 + 30 | 50 + 40 | 50 + 30 | 0 |
+
+How the PR gets there, by the rounds of §3.5:
+
+| Step | `mem_avail` | onode | data | RocksDB |
+|---|---|---|---|---|
+| Round 0, fair share = 600 × ratio | 600 | wants 400 > 180: gets 180, stays | wants 50: gets 50, leaves | wants 50: gets 50, leaves |
+| Round 1, onode alone, ratio 1 | 320 | wants 220: gets 220, leaves | | |
+| `LAST` branch, 100 × ratio added | 100 | +30 | +40 | +30 |
+
+With Adam's variant the onode cache evicts 220 MiB while the data cache is
+given 190 MiB it did not ask for. `main` runs the same rounds as the PR and
+then overwrites the three grants with 30 / 40 / 30.
+
+The two fixes give the same result in two cases: when nobody asks at
+`LAST`, and when every cache asks for more than its ratio share, because
+the rounds also hand out by ratio under contention. They differ only when
+one cache wants more than its share and another wants less.
+
+### 7.4 The measurement
+
+| Setting | Value |
+|---|---|
+| Cluster | 4 OSDs, vstart, one disk each, pool of 64 PGs, size 2 |
+| Code | `main` at `08c87641499`, plus each fix |
+| Memory | `osd_memory_target` 2 GiB, `osd_memory_base` 256 MiB, meta and kv ratio 0.30 |
+| Data | 698,316 objects of 4 KiB (`rados bench`) |
+| Load | random 4 KiB reads, 800/s for 30 minutes, same seed in every run |
+| Runs | one per variant |
+
+All three runs ended with the same cache pool on every OSD (1484 MiB), so
+they differ only in the code. Ranges are over the four OSDs, at the end of
+the run; hit rate and misses cover the last 6 minutes.
+
+| per OSD | `main` | Adam's variant | PR #73570 |
+|---|---|---|---|
+| owned by no cache | 193 to 241 MiB | 0 | 0 |
+| onode cache committed | 312 to 336 MiB | 376 to 400 MiB | 592 to 696 MiB |
+| onode cache granted at `LAST` | 134 to 201 MiB | 183 to 253 MiB | 395 to 472 MiB |
+| onodes cached | 211k to 326k | 218k to 334k | 241k to 395k |
+| onode hit rate | 86.9 to 91.4 % | 88.8 to 92.8 % | 95.1 to 96.8 % |
+| onode misses, all OSDs | 92,203 | 78,405 | 34,580 |
+| data cache committed | 408 to 464 MiB | 496 to 576 MiB | 328 to 408 MiB |
+| data cache held | 108 to 238 MiB | 129 to 297 MiB | 98 to 213 MiB |
+| RocksDB block cache committed | 264 to 336 MiB | 312 to 384 MiB | 240 to 312 MiB |
+
+Reading it:
+
+- Adam's variant gives the onode and RocksDB caches the same `LAST` grant on
+  every OSD (199 / 199, 183 / 183, 253 / 253 MiB). Both have ratio 0.30, so
+  that is the ratio split with the requests ignored. The recovered memory
+  goes mostly to the data and RocksDB caches.
+- With the PR the onode cache's request is granted and it commits 200 to
+  300 MiB more than with Adam's variant.
+- The PR's cost: the data cache gets less than on `main`.
+- Client latency was the same in all three (1.14 to 1.18 ms average). At
+  this read rate the difference shows only in the cache counters.
+
+"Owned by no cache" is `cache_bytes` minus the sum of each cache's
+`committed_bytes − reserved_bytes`, minus the 288 MiB that `reserve_extra`
+sets aside at this pool size: one `get_chunk()` per cache (§3.5), 64 MiB
+plus one 8 MiB chunk, for four caches.
+
+### 7.5 The trade
+
+| | PR #73570: grant, then split the rest | Adam's variant: split everything |
+|---|---|---|
+| Who gets the memory | the cache that asked | every cache, by its ratio |
+| Unused grants | none: only what nobody asked for is split | a cache can be given memory it does not use (data: 496 to 576 MiB committed, 129 to 297 held) |
+| Measured gain over `main` | 62 % fewer onode misses | 15 % fewer |
+| What a `LAST` request proves | little: "old entries I already hold", so the cache that filled first is favoured | not used |
+| When the load moves to another cache | the new cache grows through its PRI1 to PRI6 requests | every cache already has spare room |
+| Predictability | sizes follow occupancy | sizes follow the configured ratios |
+| Size of the change | the `LAST` branch | one condition on the loop |
+
+The measurement favours the PR by design of the workload: small objects
+and wide random reads make almost all old entries onodes. A load that
+switches between cache types is the case where Adam's variant could come
+out ahead, and it was not measured.
+
+### 7.6 What the code says about the intent
+
+It says two things.
+
+| | Manager ([`PriorityCache.cc`](https://github.com/ceph/ceph/blob/v21.3.0/src/common/PriorityCache.cc#L332)) | Caches |
+|---|---|---|
+| Written | 2019, [`75ed3b09cad`](https://github.com/ceph/ceph/commit/75ed3b09cad) | 2020, [`56351838337`](https://github.com/ceph/ceph/commit/5635183833727b09a645399dd098bc3118ddd4ba) (Cache Age Binning) |
+| Says | "For other priorities, loop until caches are satisfied"; "If this is the last priority, divide up any remaining memory based solely on the ratios" | an explicit `LAST` case in both `request_cache_bytes()` implementations |
+| Agrees with | Adam's variant | the PR |
+
+1. **Before age binning** nothing asked at `LAST`: a BlueStore cache asked
+   for everything it held at PRI1. The rounds were never guarded against
+   `LAST`, but they did nothing there, so `set_cache_bytes` was harmless.
+2. **Age binning** moved the old part of each request to `LAST` and left
+   `balance_priority()` as it was.
+
+That mismatch is the bug, and the code does not say which side was meant to
+give way. With Adam's variant the two `LAST` cases in the caches are never
+called.
+
+### 7.7 Takeaways
+
+- An entry older than the last age bin is still in the cache. `LAST` is
+  where a cache asks to keep it.
+- On `main` that request costs memory: the grant is subtracted from the
+  pool and then erased, 13 to 16 % of the pool in this test.
+- Either fix returns the memory. Which cache it goes to is a policy choice:
+  the one that asked, or all of them by ratio.
+- The policies differ only when one cache wants more than its ratio share
+  and another wants less. An OSD full of small objects is that case.
+- Read the counters before the code: equal `pri11_bytes` for two caches
+  with equal ratios shows that the requests were not used.
+
+---
+
+## 8. References
 
 **Replacement algorithms**
 
