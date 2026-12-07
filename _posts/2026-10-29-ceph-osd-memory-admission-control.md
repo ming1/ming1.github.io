@@ -228,6 +228,38 @@ The whole design in one picture:
  └────────────────────────────────────────────────────────────────────────┘
 ```
 
+**Why full 2Q for onodes, but only probation for blocks.** Both caches get
+probation for the same reason: a scan must not win the tuner's budget (§3).
+Only the onode cache also gets 2Q's ghost list:
+
+```
+ classic 2Q, and Ceph's data cache (TwoQBufferCacheShard)
+   new ─► A1in (FIFO) ─evict─► A1out (keys) ─re-miss─► Am (LRU)
+          hits in A1in do not promote; reuse is proven only by coming back
+
+ onode cache shard (commits 5, 10)
+   new ─► probation ─2 later bins─► main LRU ─evict─► ghost (keys)
+              │                                          │ re-miss
+              └─ evict: forgotten                        └──► main LRU front
+
+ block cache shard (commit 8)
+   new ─► probation ─2 later bins─► low-pri pool ─evict─► gone
+```
+
+| Reason | Onode cache | Block cache |
+|---|---|---|
+| Measured failure | §6.5: RBD 4 KiB random reads, budget below the hot set: 3× the misses (625k vs 198k). The ghost list was added for this | none clear: onode-column-family block misses in the RBD run went 0.94M → 1.13–1.59M at ratio 0.1, too noisy to act on (§5.6) |
+| Reuse density | one entry per object: a hot onode must earn two later bins by itself | about 8 onodes per block: a hot block is touched through any of them and reaches two later bins sooner |
+| Key lifetime | the object id is stable, and BlueStore knows whether the object still exists | SST file + offset: compaction rewrites files, so remembered keys go stale |
+| Code ownership | BlueStore's own class | a `rocksdb::Cache` implementation with `#if` branches per RocksDB version |
+
+The first row is measured; the other three are design reasons, not tested.
+
+Unlike classic 2Q, the ghost list remembers only what the *main LRU*
+evicted. Classic A1out remembers probation's evictions, and that would
+reward a scan: backfill lists an object, the object falls off probation,
+then the push misses and would be promoted.
+
 ### 4.2 Recovery reads with FADVISE_DONTNEED (commits 1, 2)
 
 ```
