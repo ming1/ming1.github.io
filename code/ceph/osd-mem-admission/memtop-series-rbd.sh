@@ -1,5 +1,5 @@
 #!/bin/bash
-# series-rbd: the §4.4 RBD phases on the int-rdn build, six OSDs, with the pool flag read_fadvise_dontneed off and on
+# series-rbd: the §5.5 RBD phases on the int-rdn build, six OSDs, with the pool flag read_fadvise_dontneed off and on
 # the rbd pool, twice each, so the flag can be read against the run-to-run spread. New cluster, drives discarded each.
 cd /root/git/ceph/wt/memtop-exp
 E=$PWD/exp.log

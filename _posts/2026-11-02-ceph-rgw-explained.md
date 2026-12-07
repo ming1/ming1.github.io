@@ -654,7 +654,7 @@ What a GET does **not** do:
   every GET goes through the OSD's buffer cache with the pool's default
   caching policy. That is the hook the
   [memory post]({% post_url 2026-10-29-ceph-osd-memory-admission-control %})
-  uses in §9: a pool flag that makes the OSD treat these reads as read-once.
+  uses in §8: a pool flag that makes the OSD treat these reads as read-once.
 - It writes nothing, unless the usage log (`rgw_enable_usage_log`) or the ops
   log (`rgw_enable_ops_log`) is on. Both are off by default and batched.
 

@@ -1,6 +1,6 @@
 #!/bin/bash
-# exp-rbd.sh: the §4.4 RBD phases (fio on librbd: 4 MiB fill, 4 KiB random writes, 4 KiB random reads, 4 MiB reads)
-# on a new six-OSD cluster, for §9: RBD_FLAGS="read_fadvise_dontneed" sets the flag on the rbd pool.
+# exp-rbd.sh: the §5.5 RBD phases (fio on librbd: 4 MiB fill, 4 KiB random writes, 4 KiB random reads, 4 MiB reads)
+# on a new six-OSD cluster, for §8.3: RBD_FLAGS="read_fadvise_dontneed" sets the flag on the rbd pool.
 #   usage: exp-rbd.sh <tag> <worktree under /home/ceph-wt> <rep|ec>      (rep|ec is the unused RGW data pool)
 # Derived from exp-int.sh. Six OSDs on three partitions per NVMe, target 4 GiB. Records every phase with memtop.
 set -e
