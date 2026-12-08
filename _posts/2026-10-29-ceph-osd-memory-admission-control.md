@@ -984,6 +984,64 @@ Limits of this test:
 - The cache is small. A larger cache has a larger probation, and needs a
   proportionally larger and faster shift to show the problem.
 
+#### 6.6.1 The fix, piece by piece
+
+Where the change sits. Both functions are in `LruOnodeCacheShard`
+(`BlueStore_components.cc`):
+
+```
+Onode::put()                       a use of an onode ends
+   │
+   ▼
+maybe_unpin() → _touch()           admit, promote or refresh   ◄── changed
+   │
+   ▼
+_trim_to()                         evict down to the budget    ◄── changed
+```
+
+There are now two lists of remembered keys, and one map over both:
+
+```
+      evicted from the LRU              evicted from probation
+               │                                  │
+               ▼                                  ▼
+      ghosts[0]  GHOST_LRU           ghosts[1]  GHOST_PROBATION  (no later use yet)
+                                                GHOST_LATER_HIT  (one later use)
+               └────────── ghost_pos: key → {pos, seq, kind} ──────────┘
+```
+
+When an evicted onode is read again, `_touch()` looks its key up. The miss
+counts as a use, by the same rule as a hit on a cached onode:
+
+| Remembered as | Miss in a later bin | Miss in the same bin | Credit expired |
+|---|---|---|---|
+| `GHOST_LRU` | straight to the LRU | straight to the LRU | never expires |
+| `GHOST_LATER_HIT` | straight to the LRU | probation, credit kept | probation, no credit |
+| `GHOST_PROBATION` | probation, with one later use | probation, no credit | probation, no credit |
+
+Promotion still takes uses in two later bins. The onode no longer has to
+stay on probation between them.
+
+What each piece is for:
+
+| Piece | Purpose |
+|---|---|
+| Two lists, `ghosts[2]` | a scan fills the probation list; it must not push out the LRU list's keys |
+| Three kinds, `ghost_kind_t` | carry the onode's admission state across the eviction |
+| `bin_seq` and `ghost_t::seq` | tell a miss in the same bin from one in a later bin |
+| Expiry, `bin_seq - seq` against the age bins | a scan's onode is not promoted by another pass much later |
+| `_ghost_trim()`, cap `min(max, num)` | at most one key per cached onode in each list |
+| `_ghost_clear()` | a flush, or admission turned off, leaves no keys |
+
+In `_trim_to()` the change is small: every evicted onode that still exists
+is remembered, with its kind and the bin of its last use. Before, only the
+LRU's were.
+
+This is the idea behind the history lists of 2Q and ARC: when the cache
+cannot hold an item until its next use, remember only its key. Here the key
+also carries a state, because promotion needs two later uses, not one. Most
+of the commit's size comes from that state.
+
 ## 7. Integration test: seven open PRs together
 
 Patches tested alone can still interact badly. This test merges seven open
