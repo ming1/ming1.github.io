@@ -1,7 +1,7 @@
 ---
 title: "Claude Code Usage and Best Practices"
 category: operation
-tags: [claude code, ai, best practice, productivity, skills, workflow]
+tags: [claude code, ai, best practice, productivity, skills, plugins, workflow]
 ---
 
 * TOC
@@ -1197,13 +1197,128 @@ authors.
 experience down as documents, then organizes the documents into skills.
 A skill is written-down judgment, not a prompt trick.
 
-# 6. Useful blogs
+# 6. Popular skills
 
-## 6.1 The Map Is Not the Territory: Finding Your Unknowns with Claude Fable 5
+A skill is a folder with a `SKILL.md`. Claude loads it when the task
+matches its `description`, or when you type `/<name>`. Most skills ship
+inside a plugin, and the plugin name becomes the prefix:
+`superpowers:brainstorming`, `anthropic-skills:deep-research`. Some
+entries below are plugins that also carry agents, hooks, or an MCP
+server.
+
+```
+ learn ─────────────▶ plan & build ─────────▶ check ─────────────▶ explain
+ 6.1 research         6.3 process             6.4 review           6.5 writing
+ 6.2 codebase                                 & security           & diagrams
+ ◀─────────── 6.6 tune the tool itself: skills, hooks, CLAUDE.md, usage ───────────▶
+```
+
+## 6.1 Research and papers
+
+| Skill | Use case |
+|-------|----------|
+| `anthropic-skills:deep-research` | Fans a question out to research subagents across many sources and merges the results into one narrative report — for comparisons, literature reviews, "state of X" questions. |
+| [`claude-paper:study`][claude-paper] | Turns a paper (PDF path or URL) into a study kit under `~/claude-papers/` — summary, insights, Q&A, method notes, a runnable code demo, an HTML explorer — browsable with `claude-paper:webui`. |
+| `claude-paper:summary` | One-pass summary of a paper's core ideas when a full study kit is overkill. |
+| `mattpocock-skills:research` | Answers a question from high-trust primary sources and saves the findings as a Markdown file in the repo. |
+| [`context7`][cpo] | MCP server that pulls current, version-specific library docs into context, so API answers do not come from stale training data. |
+
+## 6.2 Codebase understanding
+
+| Skill | Use case |
+|-------|----------|
+| [`understand-anything:understand`][ua] | Builds a knowledge graph of a repo (files, layers, import/call edges, a guided tour) and serves it as an interactive dashboard (`understand-dashboard`). |
+| `understand-anything:understand-chat` / `-explain` / `-diff` / `-onboard` | Answer questions, explain one file or function, assess a diff's affected components and risk, or write an onboarding guide — all from that graph. |
+| LSP plugins: [`clangd-lsp`, `rust-analyzer-lsp`, `gopls-lsp`, `pyright-lsp`][cpo] | Give Claude go-to-definition, find-references and compiler diagnostics instead of grep; on a kernel tree, generate `compile_commands.json` first (`make compile_commands.json`). |
+
+## 6.3 Development process
+
+| Skill | Use case |
+|-------|----------|
+| [`superpowers`][superpowers] | An enforced design → plan → build → verify pipeline: `brainstorming` → `writing-plans` → `subagent-driven-development` / `executing-plans`, gated by `test-driven-development`, `systematic-debugging` and `verification-before-completion` ("evidence before claims"). |
+| [`mattpocock-skills`][mp-skills] | The grill → spec → tickets → implement → review chain (§5.1), plus standalone `diagnosing-bugs`, `prototype`, `domain-modeling`, `codebase-design`, `wizard` and `handoff`. |
+| [`feature-dev`][cpo] | Anthropic's `/feature-dev`: explorer, architect and reviewer agents take one feature from codebase discovery to a reviewed implementation. |
+| [`ralph-loop`][cpo] | A Stop hook blocks exit and feeds the same prompt back until a `--completion-promise` string appears — for long, mechanically checkable grinds. |
+
+`superpowers` and `mattpocock-skills` cover the same ground. They
+differ in how they load:
+
+```
+ superpowers        SessionStart hook (startup | clear | compact)
+                    └─▶ injects using-superpowers: "invoke relevant skills BEFORE any response or action"
+                        → shapes every turn, even one-line questions
+ mattpocock-skills  no hooks
+                    └─▶ a skill loads only on /name or a description match
+```
+
+## 6.4 Review, cleanup and security
+
+| Skill | Use case |
+|-------|----------|
+| `/code-review` (built in) | Reviews the diff, a branch or a PR for correctness bugs and `CLAUDE.md` violations at a chosen effort level; `ultra` runs a multi-agent review in the cloud. |
+| `/simplify` (built in) | Finds reuse, simplification and efficiency cleanups in the changed code and applies them; it does not hunt bugs. |
+| `/security-review` (built in) | Security review of the pending changes on the current branch. |
+| [`pr-review-toolkit`][cpo] | Six focused reviewer agents: comments, tests, error handling, type design, code quality, simplification. |
+| [`security-guidance`][cpo] | Warns on risky edit patterns as they happen, reviews the diff on Stop, and checks each commit. |
+| `superpowers:receiving-code-review` | Makes Claude verify each review comment before acting on it, instead of agreeing and applying blindly. |
+
+## 6.5 Writing, diagrams and documents
+
+| Skill | Use case |
+|-------|----------|
+| [`show-me`][hl-show-me] | Explains the current topic with the smallest picture that fits — pseudocode, call tree, or an HTML page (§5.4). |
+| [`diagram-design`][diagram-design] | Architecture, flow, sequence, state and ER diagrams plus charts as self-contained HTML/SVG; exports PNG and redraws Mermaid, draw.io, Excalidraw and PlantUML. |
+| [`humanizer`][humanizer] | Rewrites AI-sounding prose (not-X-but-Y contrasts, forced triads, dashes everywhere, inflated claims) without changing what it says. |
+| `anthropic-skills:docx` / `pdf` / `pptx` / `xlsx` | Read, create and edit Office files and PDFs: extract tables, fill forms, merge and split, build decks and spreadsheets with formulas. |
+| [`frontend-design`][cpo] | Production-grade HTML/UI that avoids the generic AI look. |
+
+## 6.6 Extending Claude Code
+
+| Skill | Use case |
+|-------|----------|
+| `anthropic-skills:skill-creator` | Drafts a skill, runs evals against it, and tunes its description so it triggers when it should. |
+| `superpowers:writing-skills`, `mattpocock-skills:writing-for-agents` | Rules for documents that agents read — `SKILL.md`, `CLAUDE.md`, `AGENTS.md`; `writing-skills` tests a skill against a subagent before shipping it. |
+| [`plugin-dev`][cpo] | Seven skills for building plugins: structure, commands, agents, hooks, MCP integration, settings, skills. |
+| [`hookify`][cpo] | Turns "stop doing X" into a markdown hook rule, from an explicit instruction or by mining the conversation for unwanted behavior. |
+| [`claude-md-management`][cpo] | Audits `CLAUDE.md` quality and folds session learnings back into it. |
+| [`session-report`][cpo] | HTML report of where the tokens went: cache efficiency, subagents, skills, the most expensive prompts. |
+
+## 6.7 Install
+
+```text
+# Anthropic marketplace (usually pre-registered; else: /plugin marketplace add anthropics/claude-plugins-official)
+/plugin install superpowers@claude-plugins-official
+/plugin install feature-dev@claude-plugins-official     # same for pr-review-toolkit, security-guidance,
+                                                        # hookify, plugin-dev, context7, clangd-lsp, ...
+# third-party marketplaces: add once, then install
+/plugin marketplace add mattpocock/skills
+/plugin install mattpocock-skills@mattpocock
+/plugin marketplace add Egonex-AI/Understand-Anything
+/plugin install understand-anything@understand-anything
+/plugin marketplace add alaliqing/claude-paper
+/plugin install claude-paper@claude-paper
+/plugin marketplace add humanlayer/skills
+/plugin install show-me@skills
+/plugin marketplace add cathrynlavery/diagram-design
+/plugin install diagram-design@diagram-design
+/plugin marketplace add blader/humanizer
+/plugin install humanizer@humanizer
+```
+
+`anthropic-skills:*` (deep-research, docx/pdf/pptx/xlsx, skill-creator)
+are Anthropic's built-in skills and come with a claude.ai login. The
+document skills are also open source in [anthropics/skills][a-skills]
+(`/plugin marketplace add anthropics/skills`, then
+`/plugin install document-skills@anthropic-agent-skills`); deep-research
+is not.
+
+# 7. Useful blogs
+
+## 7.1 The Map Is Not the Territory: Finding Your Unknowns with Claude Fable 5
 
 [The Map Is Not the Territory: Finding Your Unknowns with Claude Fable 5](https://explainx.ai/blog/map-is-not-territory-fable-5-thariq-unknowns-2026) 
 
-### 6.1.1 Help Claude help you
+### 7.1.1 Help Claude help you
 
 The most important part of this process is to give Claude context about  
 your starting point. For example, tell it where you are in your thought  
@@ -1211,7 +1326,7 @@ process; disclose your experience with the problem and codebase; and let
 it work with you like a thought partner.
 
 
-### 6.1.2 Pre-implementation
+### 7.1.2 Pre-implementation
 
 #### Blind Spot Pass
 
@@ -1305,7 +1420,7 @@ Example prompts:
 This Rust crate in vendor/rate-limiter implements the exact backoff behavior I  
 want. Read it and reimplement the same semantics in our TypeScript API client.
 
-### 6.1.3 Implementation Plans
+### 7.1.3 Implementation Plans
 
 When I think I’m ready to implement, I tend to ask Claude to put together  
 an implementation plan for me to review that focuses on the parts that might   
@@ -1319,7 +1434,7 @@ likely to tweak with: data model changes, new type interfaces, and anything
 user-facing. Bury the mechanical refactoring at the bottom, I trust you on   
 that part."
 
-### 6.1.4 During implementation
+### 7.1.4 During implementation
 
 #### Implementation notes
 
@@ -1341,7 +1456,7 @@ Example prompts:
 you to deviate from the plan, pick the conservative option, log it under   
 'Deviations', and keep going."
 
-### 6.1.5 Post implementation
+### 7.1.5 Post implementation
 
 #### Pitches and explainers
 
@@ -1358,7 +1473,7 @@ Example prompts:
 "Package the prototype, the spec, and the implementation notes into a single doc   
 I can drop in Slack to get buy-in. Lead with the demo GIF."
 
-### 6.1.6 Quizzes
+### 7.1.6 Quizzes
 
 After a long working session, Claude might have accomplished a lot more than I   
 realized. Reading the code diffs can only give me a light understanding of what   
@@ -1373,10 +1488,10 @@ Example prompts:
 me a HTML report on the changes for me to read and understand with context,   
 intuition, what was done, etc. and a quiz at the bottom on the changes that I must pass.”
 
-### 6.1.7 How this comes together: launching Fable
+### 7.1.7 How this comes together: launching Fable
 
 
-### 6.1.8 discipline
+### 7.1.8 discipline
 
 The most durable part of the field guide isn't a specific tactic — it's a  
 **discipline**. A few practices worth adopting directly:
@@ -1402,7 +1517,7 @@ regression. Re-verify your map against the new model before assuming the territo
 
 
 
-# 7. Summary
+# 8. Summary
 
 **Main advantages**
 
@@ -1460,3 +1575,10 @@ regression. Re-verify your map against the new model before assuming the territo
 [emil-skills]: https://github.com/emilkowalski/skills
 [emil-design-eng]: https://github.com/emilkowalski/skills/tree/main/skills/emil-design-eng
 [emil-improve]: https://github.com/emilkowalski/skills/tree/main/skills/improve-animations
+[claude-paper]: https://github.com/alaliqing/claude-paper
+[ua]: https://github.com/Egonex-AI/Understand-Anything
+[superpowers]: https://github.com/obra/superpowers
+[cpo]: https://github.com/anthropics/claude-plugins-official
+[a-skills]: https://github.com/anthropics/skills
+[diagram-design]: https://github.com/cathrynlavery/diagram-design
+[humanizer]: https://github.com/blader/humanizer
