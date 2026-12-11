@@ -1208,9 +1208,9 @@ server.
 
 ```
  learn ─────────────▶ plan & build ─────────▶ check ─────────────▶ explain
- 6.1 research         6.3 process             6.4 review           6.5 writing
- 6.2 codebase                                 & security           & diagrams
- ◀─────────── 6.6 tune the tool itself: skills, hooks, CLAUDE.md, usage ───────────▶
+ 6.1 research         6.3 process             6.5 review           6.6 writing
+ 6.2 codebase         6.4 Rust                & security           & diagrams
+ ◀──────── 6.7 tune the tool itself: find skills, hooks, CLAUDE.md, usage ────────▶
 ```
 
 ## 6.1 Research and papers
@@ -1251,7 +1251,25 @@ differ in how they load:
                     └─▶ a skill loads only on /name or a description match
 ```
 
-## 6.4 Review, cleanup and security
+## 6.4 Writing Rust
+
+[`beautiful-rust`][beautiful-rust] distils the Google Rust Style Guide,
+the Rust API Guidelines, Effective Rust, Rust Design Patterns and
+Microsoft's Pragmatic Rust Guidelines into three skills that load on
+their own whenever Rust is in play.
+
+| Skill | Use case |
+|-------|----------|
+| `beautiful-rust:rust-best-practices` | Style and design rules applied while writing or refactoring Rust: error types, traits, async, `unsafe`/FFI, `Cargo.toml`, tests, rustdoc. |
+| `beautiful-rust:rust-review` | Runs `cargo fmt` and clippy, then reports prioritized findings, each citing the rule it breaks and the smallest fix. |
+| `beautiful-rust:rust-port` | Ports C, C++, Python, Go or JS/TS to idiomatic Rust (ownership for manual memory, `Result` for error codes, enums for flag ints) with tests that prove the port behaves the same. |
+
+The repo also ships `lints/clippy.toml` and a `[lints]` table for
+`Cargo.toml`, so the rules a machine can check are enforced by
+`cargo clippy --all-targets --all-features -- -D warnings` in CI
+instead of by the model.
+
+## 6.5 Review, cleanup and security
 
 | Skill | Use case |
 |-------|----------|
@@ -1262,7 +1280,7 @@ differ in how they load:
 | [`security-guidance`][cpo] | Warns on risky edit patterns as they happen, reviews the diff on Stop, and checks each commit. |
 | `superpowers:receiving-code-review` | Makes Claude verify each review comment before acting on it, instead of agreeing and applying blindly. |
 
-## 6.5 Writing, diagrams and documents
+## 6.6 Writing, diagrams and documents
 
 | Skill | Use case |
 |-------|----------|
@@ -1272,10 +1290,11 @@ differ in how they load:
 | `anthropic-skills:docx` / `pdf` / `pptx` / `xlsx` | Read, create and edit Office files and PDFs: extract tables, fill forms, merge and split, build decks and spreadsheets with formulas. |
 | [`frontend-design`][cpo] | Production-grade HTML/UI that avoids the generic AI look. |
 
-## 6.6 Extending Claude Code
+## 6.7 Extending Claude Code
 
 | Skill | Use case |
 |-------|----------|
+| [`find-skills`][find-skills] | On "is there a skill for X?", searches the [skills.sh](https://skills.sh/) registry (`npx skills find <query>`), filters by install count and source reputation, and installs the pick with `npx skills add`. |
 | `anthropic-skills:skill-creator` | Drafts a skill, runs evals against it, and tunes its description so it triggers when it should. |
 | `superpowers:writing-skills`, `mattpocock-skills:writing-for-agents` | Rules for documents that agents read — `SKILL.md`, `CLAUDE.md`, `AGENTS.md`; `writing-skills` tests a skill against a subagent before shipping it. |
 | [`plugin-dev`][cpo] | Seven skills for building plugins: structure, commands, agents, hooks, MCP integration, settings, skills. |
@@ -1283,7 +1302,7 @@ differ in how they load:
 | [`claude-md-management`][cpo] | Audits `CLAUDE.md` quality and folds session learnings back into it. |
 | [`session-report`][cpo] | HTML report of where the tokens went: cache efficiency, subagents, skills, the most expensive prompts. |
 
-## 6.7 Install
+## 6.8 Install
 
 ```text
 # Anthropic marketplace (usually pre-registered; else: /plugin marketplace add anthropics/claude-plugins-official)
@@ -1303,6 +1322,10 @@ differ in how they load:
 /plugin install diagram-design@diagram-design
 /plugin marketplace add blader/humanizer
 /plugin install humanizer@humanizer
+/plugin marketplace add morganlinton/BeautifulRust
+/plugin install beautiful-rust@beautiful-rust
+# skills.sh CLI: plain skill folders, shared across agents (-g = user-wide, -y = no prompts)
+npx skills add vercel-labs/skills@find-skills -g -y
 ```
 
 `anthropic-skills:*` (deep-research, docx/pdf/pptx/xlsx, skill-creator)
@@ -1582,3 +1605,5 @@ regression. Re-verify your map against the new model before assuming the territo
 [a-skills]: https://github.com/anthropics/skills
 [diagram-design]: https://github.com/cathrynlavery/diagram-design
 [humanizer]: https://github.com/blader/humanizer
+[beautiful-rust]: https://github.com/morganlinton/BeautifulRust
+[find-skills]: https://github.com/vercel-labs/skills
