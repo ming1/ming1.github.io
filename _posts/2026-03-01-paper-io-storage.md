@@ -9,6 +9,277 @@ title: Note on IO storage papers
 * TOC
 {:toc}
 
+---
+
+# zcIO: Enabling Transparent Zero-copy for NVMe/TCP
+
+## Overview
+
+zcIO: Enabling Transparent Zero-copy for NVMe/TCP
+Junghan Yoon\*, SeungYeon Shin\*, Jonghyeon Park, Jaehyun Hwang†, KyoungSoo Park
+(Seoul National University; †Sungkyunkwan University).
+FAST 2027 (prepublication). Artifact: [TNET-SNU/zcIO](https://github.com/TNET-SNU/zcIO).
+
+zcIO removes the receive-side payload copy from Linux NVMe/TCP. In a 128 KB random I/O
+profile at a saturated endpoint, payload copy is the single largest CPU consumer:
+**41.99%** of cycles on the read path and **40.52%** on the write path — more than TCP/IP
+processing and the NVMe/block control path combined. The copy exists because TCP is a byte
+stream and the block layer needs page-aligned `bio_vec` entries. zcIO makes the two layouts
+coincide through **record-aware networking**: each NVMe data-PDU payload is aligned with TCP
+segments and with 4 KB memory pages, so the received pages can be handed to a backend write
+or remapped into an application buffer instead of copied. The prototype adds 3,566 LoC to
+Linux 6.11 and reaches **67.6 GB/s (540.8 Gbps)** with 15 cores, up to **2.3×** over stock
+Linux.
+
+---
+
+## 1. The Problem: a Layout Mismatch, Not a Bandwidth Problem
+
+A received NVMe/TCP data PDU looks like this:
+
+```
+Ethernet | IP | TCP | NVMe/TCP PDU header (24 B) | block data ...
+```
+
+The NIC DMAs the frame into memory; TCP may split or coalesce PDUs arbitrarily; the block
+layer wants whole, page-aligned pages. Three facts collide:
+
+1. **Byte-stream transport.** TCP has no concept of NVMe blocks. Segments can start and end
+   anywhere.
+2. **Header offset.** The 24 B NVMe/TCP header sits in front of the block data, so data
+   begins at a non-zero page offset.
+3. **Page-granular VM.** A `bio_vec` is `(page, offset, length)`. To attach received data to
+   a bio without a copy, the data must start at page offset 0 and occupy whole pages.
+
+The default fix is `memcpy` from skb fragments into request pages. On writes, the target
+copies `H2CData` before submitting the backend bio. On reads, the initiator copies `C2HData`
+into pinned user pages (or page cache). The cost is byte-proportional, so it dominates at
+high throughput.
+
+| Bucket | Read (%) | Write (%) |
+|---|---:|---:|
+| **Payload copy** | **41.99** | **40.52** |
+| Network stack (TCP/IP, driver) | 19.18 | 19.63 |
+| Kernel overhead (sched, lock, syscall) | 17.07 | 17.99 |
+| NVMe/TCP & block I/O | 10.97 | 4.96 |
+| Buffer & page management | 9.36 | 16.88 |
+| User space | 1.43 | 0.02 |
+
+Existing approaches do not solve this transparently:
+
+- **TCP zero-copy RX / `io_uring` ZC RX** can remap or place TCP payloads, but are blind to
+  the NVMe/TCP PDU format. The 24 B header still shifts the block data, so the block layer
+  copies.
+- **DPDK / AF_XDP / SPDK** move the stack to user space or reimplement it; zero-copy, but
+  invasive.
+- **Hardware offloads** (L5O, ZeroNIC, IO-TCP) work, but require proprietary NICs/firmware
+  and application co-design.
+
+---
+
+## 2. Key Idea: Record-Aware Networking
+
+zcIO makes the transport, the NIC, and the block layer agree on one **record** — the NVMe
+block. Three observations make it practical:
+
+1. **Block size = page size.** NVMe I/Os are multiples of 4 KB, matching the common OS page
+   size.
+2. **Jumbo MTUs are normal intra-DC.** A 9000 B MTU carries a 24 B NVMe header plus up to
+   8 KB of block data in one TCP segment.
+3. **Modern NICs split headers from payload.** Header-data split can DMA L2–L4 headers into
+   a linear buffer and payload into page-backed fragments.
+
+### 2.1 Move the PDU header into TCP options
+
+The keystone trick: the sender encodes the 24 B NVMe/TCP data-PDU header in the **TCP option
+field**, increasing the TCP data offset (`doff`). On the wire, the header is now part of the
+TCP header:
+
+```
+Ethernet | IP | TCP | options = NVMe PDU header | block data ...
+```
+
+The NIC's existing header-data split boundary (`doff`) now falls **between the NVMe header
+and the block data**. Fragment pages contain only block data, starting at offset 0. The NIC
+does not need to understand NVMe/TCP; it only sees standard TCP options.
+
+The option budget is tight: 24 B NVMe header + 12 B TCP timestamp + 4 B header digest =
+**40 B**, exactly the maximum TCP option space. SACK cannot fit; SACK-bearing segments fall
+back to the copy path.
+
+### 2.2 Protocol-aware TCP segmentation
+
+TCP would otherwise segment at MSS boundaries, splitting PDUs and pages. zcIO's sender:
+
+- caps window-limited sends to the nearest PDU/block boundary;
+- pulls a straddling tail from the next `skb` into the current one with a **shallow copy**
+  (references, not payload bytes);
+- emits **8 KB records** — two clean 4 KB pages per segment;
+- software-segments only the first segment of a large PDU (24 B header in options + 8 KB
+  data); the rest use hardware **TSO** with `gso_size = 8192`.
+
+The measured TX cost is ~3% at 512 KB (8.8 vs 9.1 GB/s for hardware TSO) and ~14% at 4 KB.
+
+### 2.3 Page-sized RX stride
+
+Header split alone is not enough. High-performance NICs use **strided RX**: a large buffer
+is posted and DMA writes packets in fixed-size strides. With a sub-page stride (e.g., 1 KB),
+several packets share a physical page; an 8 KB payload crosses 4 KB boundaries, and the page
+is contaminated with headers or other traffic.
+
+zcIO configures the RX stride to the OS page size (**4 KB**) and aligns the stride base, so
+each DMA fragment occupies its own clean page. Control PDUs and unaligned tails use the
+conventional path.
+
+### The invariant
+
+> Every data-PDU payload delivered to the block layer occupies one or more complete 4 KB
+> pages, starts at page offset 0, and contains only block data.
+
+Then the copy has nothing left to do.
+
+### A concrete example (128 KB PDU, 9000 B MTU)
+
+| | Stock Linux | zcIO |
+|---|---|---|
+| TCP payload | 24 B header + 128 KB data | pure 128 KB data; header in options |
+| Segmentation | MSS = 8960 B: 24 B header + 8936 B data, then 8960 B chunks | 8 KB records: 16 segments |
+| First data byte | page offset 24 | page offset 0 |
+| Page outcome | header + partial pages; block not page-aligned | each 8 KB segment = two full 4 KB pages |
+| Copy | all 128 KB | 0 B (aligned case) |
+
+---
+
+## 3. Delivery: Two Ownership Protocols
+
+Clean pages are necessary but not sufficient. The receiver must deliver them without
+violating lifetime.
+
+### Write path (target RX): page handoff
+
+1. As `H2CData` PDUs arrive, mark page-aligned fragment pages as deferred handoff
+   candidates.
+2. After the write request is fully received, replace the request-buffer pages with the
+   received pages; offsets and lengths stay the same, only page pointers change.
+3. Hold an extra page reference while the backend disk write is in flight.
+4. Release the reference on I/O completion.
+
+The lifecycle is deterministic: NIC pool → RX fragment → bio → backend DMA → completion →
+`put_page`. This is the simplest path and the largest speedup (2.30× at 15 cores).
+
+### Read path (initiator RX): page remapping
+
+1. `C2HData` pages arrive clean and page-aligned.
+2. Update the destination **page-table entries** so the application's virtual addresses
+   point at the received pages.
+3. Stage remapped pages in a per-queue pending ring. When a threshold is reached, one
+   coalesced `flush_tlb_mm_range` invalidates the batch.
+4. Release deferred I/O completions only after the new translations are globally visible.
+   A timer tail-flush and an end-of-burst flush bound latency.
+5. Reclaim pages later: a full-overwrite I/O recycles them; `mmu_notifier` catches
+   `munmap`, exit, and VMA changes.
+
+The copy is gone, but TLB shootdowns become the new bottleneck. Inline flushing costs
+**15.3%** of CPU for 4 KB reads; deferred batching cuts it to **3.2%** (4.8–6.9× reduction),
+improving throughput by 22–30%.
+
+---
+
+## 4. Requirements: What zcIO Actually Needs
+
+This is the part that matters for deployment. zcIO is transparent to **applications**, not
+to **operators**.
+
+### 4.1 Hardware requirements
+
+| Feature | Why required | Prototype |
+|---|---|---|
+| **Header-data split at `doff`** | The sender puts the NVMe header in TCP options. The NIC must split at `doff` so the header goes to the linear buffer and only block data goes to page-backed fragments. Without it, data starts at offset 24 and no page is remappable. | ConnectX-7 `rx-gro-hw`; 10 driver lines to roll back `doff` |
+| **Page-sized strided RX (4 KB)** | Each fragment must occupy a clean page. Sub-page strides pack multiple packets per page. | `mlx5_core` striding RX; 9 driver lines |
+| **TSO** | Efficiency, not correctness. Only the first segment of a large PDU is software-segmented. | Standard NIC offload |
+| **NIC page pool** | Supplies the pages that are handed off (writes) or remapped (reads). | `mlx5_core` page pool |
+
+No programmable NIC firmware is needed, and the NIC never parses NVMe/TCP. It sees a
+standard TCP header whose `doff` includes the encapsulated PDU header. The `mlx5_core`
+changes are tiny because the hardware already exposes the split and stride modes. The design
+is not vendor-specific in principle, but the prototype is ConnectX-7-specific and the
+artifact requires its header-split functionality.
+
+If these features are missing, zcIO must fall back to the copy path. The performance floor is
+stock Linux; the headline gains disappear.
+
+### 4.2 Fabric and host assumptions
+
+- **9000 B MTU end-to-end**, larger than the block size. A 1500 B MTU cannot carry a 4 KB
+  block plus headers; zcIO's invariant fails.
+- **4 KB OS pages** and **4 KB/8 KB NVMe blocks**. 512 B blocks are legacy and would break
+  the block↔page correspondence.
+- **Low-loss fabric.** SACK-bearing segments cannot carry the 24 B NVMe header within the
+  40 B option budget, so they fall back to copying. Rare in intra-DC/cloud fabrics; common
+  in lossy ones.
+
+### 4.3 Deployment requirements
+
+- **Both endpoints run zcIO.** The wire format is non-standard: the PDU header lives in TCP
+  options. A stock NVMe/TCP endpoint cannot parse it. The paper assumes a single
+  administrative domain (e.g., a cloud provider owning compute and storage) where
+  coordinated kernel/driver deployment is feasible.
+- **NIC driver support** for header split and strided RX, plus the small `doff` rollback
+  change.
+- **Kernel integration** on both sides: `tcp_output.c` for TX segmentation,
+  `nvmet-tcp`/`nvme-tcp` for delivery, `mlx5_core` for RX placement.
+
+### 4.4 Workload/feature constraints
+
+- **Read zero-copy targets `O_DIRECT`.** Buffered I/O would require installing RX pages as
+  page-cache folios and still leaves the final `read()` copy; it is future work.
+- **TLS:** software kTLS decrypts and copies in one step (no benefit). Hardware kTLS is
+  compatible only with a header-data-**trailer** split for the 5 B TLS header and 16 B
+  authentication tag; current NIC split cannot isolate the trailer.
+- **Data digest (DDGST):** the paper discusses the 4 B header digest in the option budget but
+  not the data digest. If DDGST is enabled, the trailer at the end of the data would break
+  the clean-page invariant; this needs verification/extension.
+- **Small I/Os do not benefit.** At 4 KB, fixed costs dominate; SPDK wins small reads, and
+  RocksDB is at parity at 4 KB. zcIO is a large-transfer optimization.
+
+### 4.5 Fallback behavior
+
+zcIO takes the copy path when the invariant cannot be guaranteed:
+
+- SACK present; partial/unaligned payload; middlebox fragmentation;
+- control PDU (no data); non-page-sized or sub-page request;
+- buffered read; software kTLS; hardware kTLS without trailer split;
+- MTU smaller than a block; non-4 KB pages.
+
+Correctness is preserved; performance falls back to stock Linux.
+
+---
+
+## 5. Results and Positioning
+
+Microbenchmarks (fio, 9000 B MTU, ConnectX-7, 100 GB/s testbed):
+
+| Workload | zcIO | Linux | SPDK | Speedup |
+|---|---:|---:|---:|---|
+| 15-core random write, 256 KB | 56.1 GB/s | 24.4 | 36.3 | **2.30× / 1.70×** |
+| 15-core random read, 256 KB | **67.6 GB/s** | 35.0 | 39.4 | 1.93× / 1.71× |
+| Single-core random write, 512 KB | 9.1 GB/s | 4.2 | 6.1 | 2.17× / 1.49× |
+| Single-core random read, 512 KB | 10.2 GB/s | 4.6 | 6.9 | 2.22× / 1.48× |
+
+Applications: MLPerf UNet3D 1.56×, LLaMA3-8B checkpoint 1.39×, CosmoFlow 1.23×; 90%
+accelerator utilization with **6 cores vs 10** for Linux; RocksDB 1.58× at 128 KB values;
+Nginx 1.25–1.33×.
+
+Versus **NVMe/RDMA**, zcIO narrows but does not close the gap: RDMA still wins by 2.4–3.1×
+single-core and reaches 96.6 GB/s at 15 cores vs zcIO's 62.0 GB/s in the same multi-process
+read test. RDMA offloads transport to the RNIC; zcIO deliberately keeps the kernel TCP stack
+and standard interfaces. Its value is operational simplicity, not beating RDMA.
+
+`The copy is eliminated by changing the data layout contract, not by inventing a faster copy.`
+`Make the transport speak in pages.`
+
+---
+
 # UnICom: A Universally High-Performant I/O Completion Mechanism for Modern Computer Systems
 
 ## Overview
