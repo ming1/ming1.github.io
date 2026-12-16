@@ -2001,6 +2001,24 @@ The lock never ordered `lseek()` against `read()` either: `ksys_read()`
 stores `f_pos` after `vfs_read()` returns, outside `i_rwsem`
 (`fs/read_write.c:697-698`).
 
+**What other `.llseek` implementations do.** After the fix,
+`blkdev_llseek()` behaves like `generic_file_llseek()` on a regular file:
+
+| implementation | `SEEK_SET` / `CUR` / `END` | takes a lock for |
+|---|---|---|
+| `generic_file_llseek()` (nfs, ceph files, default case of most filesystems), `fs/read_write.c:246` | no inode lock | — |
+| ext4 (`fs/ext4/file.c:1032`), btrfs (`fs/btrfs/file.c:3768`) | no inode lock | `SEEK_HOLE` / `SEEK_DATA` only, shared |
+| xfs (`fs/xfs/xfs_file.c:1977`) | no inode lock | nothing at the VFS level |
+| shmem (`mm/shmem.c:3885`) | no inode lock | `SEEK_HOLE` / `SEEK_DATA` only |
+| fuse (`fs/fuse/file.c:2727`) | no lock for `SET` / `CUR` | `SEEK_END` (size comes from the server), hole / data |
+| the 19 other `fixed_size_llseek()` callers (mtdchar, ubi, pci sysfs, ...) | no inode lock | — |
+| `default_llseek()` (`fs/read_write.c:332`), `/dev/mem` (`mm/char-mem.c:575`) | exclusive | they update `f_pos` by hand, as `block_llseek()` did before v3.11 |
+| **`blkdev_llseek()`** | **exclusive** | **nothing left to protect** |
+
+Filesystems lock to walk extents or to refresh a remote size. A block
+device has neither: `fixed_size_llseek()` rejects `SEEK_HOLE` and
+`SEEK_DATA`, and the size is local.
+
 **Alternatives.**
 
 | alternative | why not |
