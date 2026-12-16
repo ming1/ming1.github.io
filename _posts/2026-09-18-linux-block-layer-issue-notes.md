@@ -1,7 +1,7 @@
 ---
 title: "Linux Block Layer Issue Notes"
 category: linux kernel
-tags: [linux kernel, block, blk-mq, ublk, nvme, scsi, dm, loop, io-uring, debugging, regression, race, lore, hung-task, vfork, fd-lifetime, io-wq, scheduler, thread-handoff, signals, del-gendisk, global-lock, idr, rwsem, lock-convoy, lseek]
+tags: [linux kernel, block, blk-mq, ublk, nvme, scsi, dm, loop, io-uring, debugging, regression, race, lore, hung-task, vfork, fd-lifetime, io-wq, scheduler, thread-handoff, signals, del-gendisk, global-lock, idr, rwsem, lock-convoy, lseek, quiesce, memory-barrier]
 ---
 
 * TOC
@@ -903,7 +903,7 @@ for-next, 4% with his series.
 
 | problem | fix idea | status |
 |---|---|---|
-| too little | keep canceling until the old server has no command left | open, Josef |
+| too little | keep canceling until the old server has no command left | late COMMIT: closed by `b79225a8965f`; two more cases: §7 |
 | resent | don't cancel when QUIESCE_DEV returns early | open; the alternative fix turns the oops into `-ENODEV` |
 | stalled | check and take under `cancel_mutex`, which a reset needs | closed by the alternative fix |
 
@@ -2078,3 +2078,249 @@ Not run: blktests, xfstests, 32-bit.
 - **Controls find the cause fast.** `pread()`, `O_DIRECT` and a second
   mapping each remove one condition; together they point at the device
   inode lock before any stack trace.
+
+# 7. ublk: QUIESCE_DEV leaves one server command pending, so the server never exits
+
+| | |
+|---|---|
+| Report | [\[PATCH 0/2\] ublk: cancel commands left pending during recovery](https://lore.kernel.org/linux-block/202612151506363504N2QOwB5zywEb4ibd879G@zte.com.cn/), Shao Mingyin, 2026-12-15: one driver patch and one selftest. Follow-up to `b79225a8965f` ("ublk: cancel commits arriving after the quiesce scan") and to [its review](https://lore.kernel.org/r/avkYMF-_bBaIfBly@fedora-laptop). Continues §3.7.1 |
+| Affects | v6.16+, since `b465ae7b2524` ("ublk: add feature UBLK_F_QUIESCE"); only devices with `UBLK_F_QUIESCE`, and only with `UBLK_F_NEED_GET_DATA` (gap A) or a registered request buffer (gap B) |
+| Component | ublk command cancel path, `drivers/block/ublk_drv.c` |
+| Fix | patch 1/2: the command handler re-checks `->canceling` after it publishes a command; a new flag `UBLK_IO_FLAG_COMMIT_READY` lets the scan cancel a committed command whose old request is still held |
+| Status | posted, no reply yet. Both gaps reproduced here, the patch closes both. Review points open (§7.5): cost on the I/O path, no `Cc: stable` |
+| Code base | `block/for-7.5/block` at `5db33d25592c` (v7.4-rc2-57); all `file:line` refer to it. Tests ran on `36727e33dc6a` + `b79225a8965f` (§7.6) |
+
+## 7.1 The story in one view
+
+QUIESCE_DEV cancels the server's commands in **one scan**. A command that
+the scan skips, or that arrives after it, is canceled by nobody. The
+server waits for that command forever and the device stays LIVE.
+`b79225a8965f` fixed the late COMMIT. Two cases are left.
+
+```
+     QUIESCE_DEV (control task)      ublk server, tag T              tag T
+     ──────────────────────────      ────────────────────────────    ─────────────────────
+#1                                   gap B: COMMIT_AND_FETCH, T's    cmd ACTIVE, old
+                                     buffer is still registered      request still started
+#2   ->canceling = 1, queue quiesced
+     wait: one idle tag per queue
+#3   ublk_cancel_dev(): ONE scan
+       idle FETCH       → ABORT
+       request started  → skip       gap B: T is skipped             cmd not canceled
+#4   returns 0
+#5                                   gap A: NEED_GET_DATA, copy      ACTIVE, no request
+                                     fails → request is requeued     will use the cmd
+#6                                   gets N-1 ABORTs, waits for      device stays LIVE
+                                     the last one forever
+#7   fix: the handler checks ->canceling after it publishes a command (A);
+          COMMIT marks the command COMMIT_READY, so the scan may cancel it (B)
+```
+
+1. **#2–#3** QUIESCE_DEV sets `->canceling`, waits until each queue has
+   one idle tag, then scans every tag once (`:5475-5519`).
+2. **#3** The scan cancels a command only if no request is started on
+   its tag (`:2881`). That rule protects a command with task work
+   queued.
+3. **#1, #3 gap B** A committed request with a registered buffer stays
+   started until the buffer is released. Its new command looks busy and
+   is skipped.
+4. **#5 gap A** After the scan, NEED_GET_DATA publishes a command. If
+   the copy fails, the request is requeued and the command stays. With
+   `->canceling` set, `ublk_queue_rq()` never gives it a request again.
+5. **#6** The server exits only when all its commands are back. One is
+   missing, so it waits. The device stays LIVE.
+6. **#7** Patch 1/2 covers both cases.
+
+```
+#1–#6   7.2 report → 7.3 analysis       #7   7.4 fix → 7.5 review → 7.6 validation
+```
+
+## 7.2 Report
+
+The series has two patches.
+
+| patch | what it does |
+|---|---|
+| 1/2 `ublk: cancel commands left pending during recovery` | driver fix, +38/−11 in `ublk_drv.c` |
+| 2/2 `selftests: ublk: exercise cancellation during recovery` | `test_recover_05.sh` and two cases in `ublk_cancel_ready.c` |
+
+The test has three cases. Each uses one queue and waits for an ABORT on
+every tag.
+
+| case | setup | what must happen |
+|---|---|---|
+| delayed COMMIT | `fault_inject --delay_us 3000000`, one direct write, then quiesce | write done, QUIESCED |
+| late NEED_GET_DATA (gap A) | depth 4; quiesce first, then NEED_GET_DATA with address `~0` | 4 ABORTs, QUIESCED |
+| held COMMIT (gap B) | depth 4, zero copy; register buffer, COMMIT, then quiesce | 4 ABORTs, write done, QUIESCED |
+
+The reporter's result, next-20261204, QEMU/TCG, two runs per kernel:
+
+```
+                            unpatched              patched
+  delayed COMMIT            write done, QUIESCED   write done, QUIESCED
+  late NEED_GET_DATA        3/4 ABORT              4/4 ABORT
+  held COMMIT               3/4 ABORT              4/4 ABORT
+```
+
+My run of the same test gives the same numbers (§7.6):
+
+```
+delayed COMMIT: write completed, device QUIESCED
+only 3/4 commands aborted                          <- late NEED_GET_DATA
+held COMMIT: only 3/4 commands aborted
+recover_05 : [FAIL]
+```
+
+## 7.3 Analysis
+
+**What the scan sees.** A tag is in one of five states when the scan
+passes. `ACTIVE` means the driver holds a command of the server for this
+tag (`:160`). The scan is `ublk_cancel_cmd()` (`:2860-2885`).
+
+| # | state of the tag | `ACTIVE` | request started | scan | who cancels the command later |
+|---|---|---|---|---|---|
+| 1 | idle, FETCH pending | yes | no | **cancel** | done |
+| 2 | new request, task work queued | yes | yes | skip, must | task work runs; then as state 3 |
+| 3 | server owns the request | no | yes | skip | COMMIT: the check of `b79225a8965f` (`:3617`) |
+| 4 | server owns it, then NEED_GET_DATA fails | yes | no (requeued) | already passed | **nobody: gap A** |
+| 5 | committed, buffer still registered | yes | yes (old request) | skip, wrong | **nobody: gap B** |
+
+States 2 and 5 look the same to the scan: `ACTIVE` and a started
+request. Only state 2 has task work on the command.
+
+**Why, bottom-up.**
+
+```
+server never exits, device stays LIVE                        (test: 3/4 ABORT)
+ ├─ why?  one command of the server is never completed
+ │   ├─ gap A  UBLK_IO_NEED_GET_DATA after the scan
+ │   │    ublk_fill_io_cmd(): command published, ACTIVE          (:3628, :3273)
+ │   │    ublk_get_data() → ublk_start_io(): nothing mapped,
+ │   │      blk_mq_requeue_request(), return false               (:1810)
+ │   │    handler returns -EIOCBQUEUED, no ->canceling check     (:3630-3635)
+ │   │    requeued request → ublk_queue_rq(): ->canceling is set,
+ │   │      __ublk_abort_rq(), never ublk_queue_cmd()            (:2248-2251)
+ │   │
+ │   └─ gap B  COMMIT_AND_FETCH before ->canceling is set
+ │        ublk_need_complete_req() is false: a registered
+ │          buffer holds a reference, request stays started      (:3609)
+ │        ->canceling is 0, so the check at :3617 does nothing
+ │        scan: ACTIVE, request started → return                 (:2881)
+ │        buffer released later → request completes,
+ │          nothing looks at the command again                   (:3308)
+ └─ why only one scan?  QUIESCE_DEV waits for ONE idle tag per
+    queue, then scans once                                       (:5458, :5516)
+```
+
+**The guarantee that broke.** "Every command of the server is canceled
+once `->canceling` is set." The scan gives it for state 1. Dispatch gives
+it for state 2. `b79225a8965f` gives it for a late COMMIT. No code gives
+it for states 4 and 5.
+
+**Why it usually works.**
+
+| condition | why the bug hides |
+|---|---|
+| NEED_GET_DATA copy succeeds | the command completes at once with `UBLK_IO_RES_OK` (`:3630-3633`) |
+| no registered buffer at COMMIT | the request completes in the handler, the tag is idle at the scan |
+| a second QUIESCE_DEV, STOP_DEV, or the server is killed | the commands are scanned again; by then neither request is started |
+
+## 7.4 Fix
+
+Patch 1/2 makes three changes.
+
+| change | where | closes |
+|---|---|---|
+| after COMMIT and after a failed NEED_GET_DATA: `smp_mb()`, read `->canceling`, call `ublk_cancel_cmd()` | end of `ublk_ch_uring_cmd_local()` | gap A, and the late COMMIT as before |
+| COMMIT sets `UBLK_IO_FLAG_COMMIT_READY`; `ublk_queue_cmd()` and `ublk_queue_rqs()` clear it before they queue task work; the scan skips the started-request rule when it is set | `:2138`, `:2311`, `:2860`, `:3609` | gap B |
+| `smp_mb()` in `ublk_cancel_cmd()` before it reads `io->flags` | `:2867` | scan and handler cannot both miss each other |
+
+The scan after the patch, trimmed:
+
+```c
+	smp_mb();		/* pairs with the handler */
+	flags = READ_ONCE(io->flags);
+	if (!(flags & UBLK_IO_FLAG_ACTIVE))
+		return;
+	req = blk_mq_tag_to_rq(ub->tag_set.tags[ubq->q_id], tag);
+	if (!(flags & UBLK_IO_FLAG_COMMIT_READY) && req &&
+	    blk_mq_request_started(req) && req->tag == tag)
+		return;
+	ublk_complete_cancelled_cmd(ubq, io, issue_flags);
+```
+
+`COMMIT_READY` tells state 5 from state 2:
+
+```
+ COMMIT handler            set COMMIT_READY    "no task work uses this command"
+ queue_rq, new request     clear COMMIT_READY, then queue task work
+ scan, flag set            cancel, even if the old request is still started
+ scan, flag clear          keep the started-request rule
+```
+
+**Why it is safe.**
+
+| risk | answer |
+|---|---|
+| the scan cancels a command with task work queued | `queue_rq` clears the flag first. `->canceling` is set with the queue quiesced, so every `queue_rq` that ran before it is finished and its clear is visible |
+| scan and handler complete one command twice | both go through `ublk_complete_cancelled_cmd()`: `cancel_lock` and `CANCELED` allow one winner (`:2839`) |
+| scan and handler both miss | handler: store `ACTIVE`, `smp_mb()`, load `->canceling`. Scan: store `->canceling`, `smp_mb()`, load `ACTIVE`. One of them sees the other |
+| the old request after its command is canceled | it completes from `ublk_io_release()` and does not use `io->cmd`; the test checks that the write returns 4096 |
+| `queue_rq` writes `io->flags` without a lock | the cancel side writes `CANCELED` only when `queue_rq` can no longer reach the clear: `->canceling` is set under quiesce, or the disk is deleted (STOP_DEV, `:3143`). Correct, but see §7.5 |
+
+## 7.5 Review
+
+The analysis in the series is correct and the patch closes both gaps.
+These points are open.
+
+| # | point | weight |
+|---|---|---|
+| 1 | **Cost on the I/O path.** Every COMMIT_AND_FETCH now runs `smp_mb()`. Every request adds a store to `io->flags` in `queue_rq`, from the submitting CPU, to a cache line the server task writes. The series has no performance numbers | should be measured (null target, `t/io_uring`) |
+| 2 | **A new writer for `io->flags`.** Until now only the server task wrote it, plus `CANCELED` under `cancel_lock`. The clear in `queue_rq` is a read-modify-write of the whole word from another context. A separate byte in `struct ublk_io` would make it a plain store and remove the rule | design |
+| 3 | **The patch also fixes a race in `b79225a8965f`, and does not say so.** There the COMMIT handler cancels with no check for task work. Sequence: the handler completes the old request, the tag is reused, `queue_rq` queues task work on the new command, quiesce finishes, the handler sees `->canceling` and completes the command. The task work then runs on a completed command. It needs the handler to stall for one RCU grace period. *From reading the code, not reproduced.* The patch routes this through `ublk_cancel_cmd()`, which keeps the rule | worth a line in the commit log; argues for `Cc: stable` |
+| 4 | **No `Cc: stable`.** `b79225a8965f` has it and the same `Fixes:` tag. This patch needs it too, and depends on that commit | tags |
+| 5 | **A small window is left in gap A.** `ublk_prep_req()` starts the request (`:2222`) before `queue_rq` checks `->canceling` (`:2248`). If the requeued request is in that window when the handler runs `ublk_cancel_cmd()`, the command is skipped again. The requeue is delayed by 3 ms, so it needs an early kick. *Inference, not seen* | low |
+| 6 | **The test skips on a fresh boot with `CONFIG_BLK_DEV_UBLK=m`.** `_have_feature` runs before `_prep_test` loads the module, as in `test_recover_03.sh`. It exits 4 here until `ublk_drv` is loaded by hand | test |
+| 7 | Evidence is two runs per kernel under TCG. FETCH_REQ returns before the new check; batch mode has its own cancel path and is not touched | note |
+
+One alternative for point 1, not tested: let the slow side pay. The
+handler runs "publish, read `->canceling`" under `rcu_read_lock()`, and
+the control path calls `synchronize_rcu()` between setting `->canceling`
+and the scan. That gives the same ordering with no barrier per I/O. It
+does not remove the `queue_rq` store.
+
+## 7.6 Validation
+
+Patch 2/2's `test_recover_05.sh` in vmtest (KVM, 16 vCPUs, lockdep on),
+through
+[`ublk-quiesce-late-cmd-run.sh`]({{ site.baseurl }}/code/block/ublk-quiesce-late-cmd-run.sh),
+which loads `ublk_drv` first (§7.5 point 6). Kernel: `36727e33dc6a`
+(v7.4-rc6-3) with `b79225a8965f` applied; "patched" adds patch 1/2. Only
+`ublk_drv.ko` differs. Two boots per kernel.
+
+| test | + `b79225a8965f` | + patch 1/2 |
+|---|---|---|
+| delayed COMMIT | write done, QUIESCED | write done, QUIESCED |
+| late NEED_GET_DATA (gap A) | **3/4 ABORT**, 2 of 2 runs | 4/4 ABORT, QUIESCED, 2 of 2 |
+| held COMMIT (gap B) | **3/4 ABORT**, 2 of 2 runs | 4/4 ABORT, write done, QUIESCED, 2 of 2 |
+| `test_recover_05.sh` | FAIL | PASS |
+| 32 selftests, one boot: recover 01–05, generic, null, loop, stripe, stress 01–05 | not run | 31 PASS, 1 skip (`test_generic_02.sh`), no kernel warning |
+
+Not run: a performance comparison, batch mode, auto buffer registration,
+a weakly ordered architecture, blktests.
+
+## 7.7 Takeaways
+
+- **One scan cannot cancel what arrives later.** Every path that
+  publishes a command must check the cancel flag itself, after it
+  publishes.
+- **"Request started" is not "command in use".** A committed request
+  can stay started while its buffer is registered. A rule built on the
+  request state then blocks the cancel of a free command.
+- **Store, barrier, load on both sides.** A flag set by one task and a
+  command published by another need a full barrier each, or both can
+  miss.
+- **A fix for a rare path should not tax the fast path unmeasured.** A
+  barrier and a shared store per I/O need numbers.
+- **Write the test first.** The three cases show which gaps a fix leaves:
+  the first fix passed case 1 and failed cases 2 and 3.
