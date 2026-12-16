@@ -2087,7 +2087,7 @@ Not run: blktests, xfstests, 32-bit.
 | Affects | v6.16+, since `b465ae7b2524` ("ublk: add feature UBLK_F_QUIESCE"); only devices with `UBLK_F_QUIESCE`, and only with `UBLK_F_NEED_GET_DATA` (gap A) or a registered request buffer (gap B) |
 | Component | ublk command cancel path, `drivers/block/ublk_drv.c` |
 | Fix | patch 1/2: the command handler re-checks `->canceling` after it publishes a command; a new flag `UBLK_IO_FLAG_COMMIT_READY` lets the scan cancel a committed command whose old request is still held |
-| Status | posted, no reply yet. Both gaps reproduced here, the patch closes both. Review points open (§7.5): cost on the I/O path, no `Cc: stable` |
+| Status | posted, no reply yet. Both gaps reproduced here, the patch closes both. Review points open (§7.5): cost on the I/O path, no `Cc: stable`. A cleaner fix with no I/O path cost is designed in §7.7, not implemented |
 | Code base | `block/for-7.5/block` at `5db33d25592c` (v7.4-rc2-57); all `file:line` refer to it. Tests ran on `36727e33dc6a` + `b79225a8965f` (§7.6) |
 
 ## 7.1 The story in one view
@@ -2133,6 +2133,7 @@ server waits for that command forever and the device stays LIVE.
 
 ```
 #1–#6   7.2 report → 7.3 analysis       #7   7.4 fix → 7.5 review → 7.6 validation
+#2      the wait is a no-op: 7.7, with a fix that leaves the I/O path alone
 ```
 
 ## 7.2 Report
@@ -2309,7 +2310,155 @@ which loads `ublk_drv` first (§7.5 point 6). Kernel: `36727e33dc6a`
 Not run: a performance comparison, batch mode, auto buffer registration,
 a weakly ordered architecture, blktests.
 
-## 7.7 Takeaways
+## 7.7 A cleaner fix: drain with the queue quiesced, then cancel
+
+*Design and test plan. Not implemented: only the 4-line spike in §7.7.5
+was run. `file:line` as in the rest of §7, plus `block/` at the same
+commit.*
+
+### 7.7.1 The wait before the scan never waits
+
+QUIESCE_DEV calls `ublk_wait_for_idle_io()` before the scan (`:5507`).
+It is meant to wait for the server's in-flight I/O. It returns at once:
+
+```
+blk_mq_tagset_busy_iter()        passes only STARTED requests
+                                 (block/blk-mq-tag.c:373, :460)
+ublk_count_busy_req()   (:5415)  counts only NOT started requests → 0
+ubq_has_idle_io()       (:5428)  0 < q_depth → always true
+ublk_wait_for_idle_io()          first pass succeeds, no sleep
+```
+
+So the scan runs while the server still owns requests. The late COMMIT
+and both gaps of §7.3 come from that. It has been so since
+`b465ae7b2524`.
+
+### 7.7.2 The design
+
+The server can close the char device only when all its commands are
+back. One scan returns them all only if no request is in flight. So:
+drain first, and keep the queue quiesced from the drain to the scan.
+
+```
+ today                                    proposed
+ ─────────────────────────────────        ───────────────────────────────────────
+ quiesce; ->canceling = 1; unquiesce      blk_mq_quiesce_queue()         ┐
+ wait (no-op)                             wait: no request started       │ queue
+ scan once                                ok:   ->canceling = 1; scan    │ stays
+                                          fail: change nothing           │ quiesced
+                                          blk_mq_unquiesce_queue()       ┘
+```
+
+```c
+	blk_mq_quiesce_queue(disk->queue);
+	quiesced = true;
+	ret = ublk_wait_for_idle_io(ub, timeout_ms);	/* no started request */
+	if (!ret) {
+		mutex_lock(&ub->cancel_mutex);
+		ublk_set_canceling(ub, true);
+		mutex_unlock(&ub->cancel_mutex);
+	}
+	...
+	mutex_unlock(&ub->mutex);
+	if (quiesced && !ret) {
+		synchronize_rcu();		/* proof step 5 */
+		ublk_cancel_dev(ub);
+	}
+	if (quiesced)
+		blk_mq_unquiesce_queue(disk->queue);
+```
+
+| piece | change |
+|---|---|
+| `ublk_count_busy_req()` | count every request it gets: the iterator passes only started ones |
+| `ubq_has_idle_io()` | "no busy request"; new name and comments |
+| `ublk_ctrl_quiesce_dev()` | the order above; `quiesced` keeps the early-return paths from unquiescing |
+| I/O path | nothing: no barrier, no flag, no store in `queue_rq` |
+
+### 7.7.3 Why one scan is now enough
+
+Non-batch mode.
+
+| # | claim | why |
+|---|---|---|
+| 1 | a quiesced queue starts no request | `blk_mq_start_request()` is called only from `ublk_prep_req()` (`:2222`); `queue_rqs` is skipped when quiesced (`block/blk-mq.c:2882`) |
+| 2 | "no started request" stays true once seen | from 1: the count only falls |
+| 3 | then the server owns no tag and no task work is pending | both states keep the request started. The paths that idle a request run with the command back in the driver: failed copy (`:1810`), short READ requeue (`:1661`), dispatch on an exiting task (`:1708`) |
+| 4 | so every command is held by the driver and passes the started-request rule | command and request alternate per tag (`:2881`) |
+| 5 | the scan sees every command published before the request went idle | x86: store order. Elsewhere `synchronize_rcu()` puts every CPU through a full barrier, as `membarrier` relies on |
+| 6 | no command arrives after the scan | COMMIT and NEED_GET_DATA need a tag the server owns (`:3576`); FETCH refuses an `ACTIVE` tag (`:3418`); new requests meet `->canceling` (`:2248`) |
+
+The three cases follow from 3:
+
+| case | what keeps a request started | at the scan |
+|---|---|---|
+| late COMMIT | the server has not committed | committed, command idle |
+| late NEED_GET_DATA (gap A) | the server has not answered; a failed copy requeues | request idle, command held |
+| held COMMIT (gap B) | the registered buffer | buffer released, command idle |
+
+### 7.7.4 What changes for users, and what stays open
+
+| | today | proposed |
+|---|---|---|
+| success | returns at once; the server may hang (§7.3) | returns after in-flight I/O is done; every command is aborted |
+| `-EBUSY`, `-EINTR` | `->canceling` stays set, I/O is parked | nothing changed, device fully LIVE |
+| timeout 0 | returns at once | really waits; a signal or the server's death ends it |
+| server dies during the wait | — | the release work aborts its requests before it takes `ub->mutex` (`:2633`), so the wait ends |
+
+Open, and left alone on purpose:
+
+| point | why not now |
+|---|---|
+| the early `ret = 0` path still scans (`:5494`, §3.7.2 "resent") | a second behavior change; its own patch |
+| the COMMIT check of `b79225a8965f` (`:3617`) | dead on the quiesce path after this, but `ublk_start_cancel()` also sets `->canceling`; remove later, or never |
+| batch mode | the wait returns 0 early for it (`:5442`); not covered |
+| the wait runs under `ub->mutex`; a long quiesce parks requests | a long drain blocks other control commands and queue freezes until the timeout; needs a line in the UAPI comment |
+| the scan still runs after `ub->mutex` is dropped | §3.7.2 "stalled" is where it was |
+
+Compared with patch 1/2 of the series:
+
+| | patch 1/2 | drain, then cancel |
+|---|---|---|
+| I/O path | `smp_mb()` per COMMIT, store per request, new flag | none |
+| server hears of the quiesce | at once | after its in-flight I/O |
+| quiesce with a buffer held forever | aborts the command, write stays out | `-EBUSY`, device stays LIVE |
+| size | +38/−11 | about 25 lines, slow path only |
+
+### 7.7.5 Tests
+
+Run so far: the
+[spike]({{ site.baseurl }}/code/block/ublk-quiesce-wait-all-idle-spike.diff)
+only (fixed count, old order), on `36727e33dc6a` without `b79225a8965f`,
+two boots each.
+
+| test | master | + spike |
+|---|---|---|
+| delayed COMMIT (case 1 of `test_recover_05.sh`) | **device stays LIVE**, 2 of 2 | QUIESCED, 2 of 2 |
+| `test_recover_01`..`04` | not run | PASS |
+
+Cases 2 and 3 of the series' test expect an ABORT while the server owns
+a request. That state cannot occur here, so they must become `-EBUSY`
+cases. As written, case 2 hung in its own cleanup under the spike.
+
+Plan for the full change, A/B against master, lockdep on:
+
+| # | test | proves |
+|---|---|---|
+| 1 | delayed COMMIT; `test_recover_01`..`05`; `test_batch_*` | the fix; no regression |
+| 2 | quiesce with a short timeout while NEED_GET_DATA is pending, then I/O | `-EBUSY` changes nothing |
+| 3 | the same with a held buffer; release it; quiesce again | the retry succeeds |
+| 4 | every tag of a queue busy, then quiesce | the case the old wait was written for |
+| 5 | kill the server while quiesce waits with timeout 0 | no deadlock; device ends QUIESCED |
+| 6 | QUIESCE_DEV twice on a QUIESCED device | no unbalanced unquiesce |
+| 7 | a signal during the wait | `-EINTR`, device LIVE |
+| 8 | STOP_DEV and DEL_DEV during the wait | they finish after it; no lock inversion |
+| 9 | fio with quiesce and recover in a loop | stress |
+| 10 | `WARN_ON_ONCE()` after the scan if a tag is not `CANCELED` | proof steps 3–6, checked by every test above |
+| 11 | object code of `ublk_queue_rq()` and the COMMIT handler, before and after | I/O path untouched |
+
+Not testable here: a weakly ordered CPU (proof step 5).
+
+## 7.8 Takeaways
 
 - **One scan cannot cancel what arrives later.** Every path that
   publishes a command must check the cancel flag itself, after it
@@ -2322,5 +2471,8 @@ a weakly ordered architecture, blktests.
   miss.
 - **A fix for a rare path should not tax the fast path unmeasured.** A
   barrier and a shared store per I/O need numbers.
+- **Check that a wait waits.** The helper counted idle requests under an
+  iterator that passes only started ones. Each half looks right alone, and
+  the races it left were fixed one by one downstream.
 - **Write the test first.** The three cases show which gaps a fix leaves:
   the first fix passed case 1 and failed cases 2 and 3.

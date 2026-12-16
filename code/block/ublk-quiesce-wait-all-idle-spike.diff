@@ -1,0 +1,24 @@
+diff --git a/drivers/block/ublk_drv.c b/drivers/block/ublk_drv.c
+index 0699f22714fd..e04f201d4f2a 100644
+--- a/drivers/block/ublk_drv.c
++++ b/drivers/block/ublk_drv.c
+@@ -5381,7 +5381,8 @@ static bool ublk_count_busy_req(struct request *rq, void *data)
+ {
+ 	struct count_busy *idle = data;
+ 
+-	if (!blk_mq_request_started(rq) && rq->mq_hctx->driver_data == idle->ubq)
++	/* blk_mq_tagset_busy_iter() only passes started requests */
++	if (rq->mq_hctx->driver_data == idle->ubq)
+ 		idle->nr_busy += 1;
+ 	return true;
+ }
+@@ -5394,7 +5395,8 @@ static bool ubq_has_idle_io(const struct ublk_queue *ubq)
+ 	};
+ 
+ 	blk_mq_tagset_busy_iter(&ubq->dev->tag_set, ublk_count_busy_req, &data);
+-	return data.nr_busy < ubq->q_depth;
++	/* ->canceling is set: no new request is started, so this only drops */
++	return !data.nr_busy;
+ }
+ 
+ /* Wait until each hw queue has at least one idle IO */
