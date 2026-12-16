@@ -1,7 +1,7 @@
 ---
 title: "Linux Block Layer Issue Notes"
 category: linux kernel
-tags: [linux kernel, block, blk-mq, ublk, nvme, scsi, dm, loop, io-uring, debugging, regression, race, lore, hung-task, vfork, fd-lifetime, io-wq, scheduler, thread-handoff, signals, del-gendisk, global-lock, idr]
+tags: [linux kernel, block, blk-mq, ublk, nvme, scsi, dm, loop, io-uring, debugging, regression, race, lore, hung-task, vfork, fd-lifetime, io-wq, scheduler, thread-handoff, signals, del-gendisk, global-lock, idr, rwsem, lock-convoy, lseek]
 ---
 
 * TOC
@@ -1815,3 +1815,248 @@ id to be freed. That is by design and the same on both kernels.
 - **A flush-on-remove is a policy, not a property of the lock.** Dropping
   the mutex fixes the collateral damage; the stuck device needs a surprise
   removal policy, which is a separate, harder decision.
+
+# 6. block: lseek() on a block device waits for every buffered read in flight
+
+| | |
+|---|---|
+| Report | [\[REGRESSION\] block: lseek()+read() on one block device is serialized across processes since c0e473a0d226](https://lore.kernel.org/linux-block/CAFgQXt9Z6DJ6mrkhDwbeu3Qaj7F2e2oDOre8cecNbDGjeBCmmQ@mail.gmail.com/), Frédéric Nass, 2026-12-15, with a dm-delay reproducer and a tested diff. First seen by Théophile Bastian on [ceph-users](https://lists.ceph.io/hyperkitty/list/ceph-users@ceph.io/thread/P3YST27UQPQ7KREREY6OZUHWADOLIGFX/): random reads on RBD over slow HDDs |
+| Affects | v6.15+, since `c0e473a0d226` ("block: fix race between set_blocksize and read paths"); also 6.1.y, 6.6.y, 6.12.y through stable, per the report (not checked here) |
+| Component | block device file operations, `block/fops.c` |
+| Fix | `blkdev_llseek()` takes no `i_rwsem` (the report's diff) |
+| Status | analysis + A/B in a VM; the diff is correct but not posted as a patch yet (no Signed-off-by, tabs lost) |
+| Code base | `36727e33dc6a` (v7.4-rc6-3); all `file:line` refer to it |
+
+## 6.1 The story in one view
+
+Since v6.15 a buffered read of a block device holds the device inode's
+`i_rwsem` until its I/O is done. `lseek()` takes the same lock exclusive.
+So each `lseek()` waits for all reads in flight, and `lseek()`+`read()`
+from N processes runs the reads almost one at a time.
+
+```
+     process A                    process B                   process C
+     ────────────────────────     ────────────────────────    ────────────────────────
+#1   read()
+       inode_lock_shared() ──┐
+       filemap_read()        │ I/O, 100 ms
+#2                           │    lseek()
+                             │      inode_lock()  D ──┐
+#3                           │                        │     read()
+                             │                        │       inode_lock_shared()  D
+       inode_unlock_shared() ┘                        │       writer waits: readers queue
+                                    seek, unlock  ◄───┘
+                                  read(): I/O, 100 ms         lseek() waits again ...
+#4   reads run almost one at a time: N processes take up to N times as long
+#5   fix: blkdev_llseek() takes no lock (size: bd_size_lock, SEEK_CUR: f_lock)
+```
+
+1. **#1** `c0e473a0d226` holds `i_rwsem` shared across `filemap_read()`,
+   I/O wait included, so `set_blocksize()` cannot change the folio size
+   under a reader (`block/fops.c:880-893`).
+2. **#2** `blkdev_llseek()` takes it exclusive (`:592`): it waits for
+   every read on the device, from any process.
+3. **#3** While a writer waits, new readers wait too. Reads overlap only
+   in small batches between two `lseek()`s.
+4. **#4** N processes take up to N times as long (here 2.5× at N=4, 4.2×
+   at N=8). `pread()`, `O_DIRECT` and a second mapping of the same image
+   (its own inode) are not affected.
+5. **#5** The lock in `blkdev_llseek()` protects nothing since v3.11.
+   Remove it.
+
+```
+#1–#4   6.2 report → 6.3 analysis       #5   6.4 fix → 6.5 validation
+```
+
+## 6.2 Report
+
+Reproducer from the report: dm-delay adds 100 ms to each I/O; each process
+does 20 random 100 KiB reads, one `dd skip=` (`lseek()` + `read()`) each.
+
+```
+truncate -s 2400M /tmp/loop.img
+L=$(losetup -f --show /tmp/loop.img)
+dmsetup create slow --table "0 $(blockdev --getsz $L) delay $L 0 100"
+dd if=/dev/mapper/slow bs=100k skip=$((RANDOM % 22500)) count=1 of=/dev/null   # x 20
+```
+
+The reporter's numbers, wall time per process:
+
+| kernel | 1 process | 4 processes | 4, `O_DIRECT` |
+|---|---|---|---|
+| 6.1.158 (before the stable backport) | 2.1 s | 2.1 s | – |
+| 6.1.187 | 2.1 s | 7.6–8.2 s | 2.2 s |
+| 6.18.3 | 2.1 s | 7.4–7.8 s | 2.1 s |
+| 7.4-rc7 | 2.1 s | 8.3 s (8 processes: 17.3 s) | 2.1 s |
+
+`pread()` instead of `lseek()`+`read()`: parallel again. One rbd mapping
+per process: parallel again. Stack samples on 6.1.187, 4 `dd`: always 3 in
+`lseek()`, 1 in `read()`:
+
+```
+3 x  blkdev_llseek / ksys_lseek / do_syscall_64
+1 x  folio_wait_bit_common / filemap_get_pages / filemap_read / blkdev_read_iter
+```
+
+Reproduced on `36727e33dc6a` with
+[`bdev-llseek-read-serialize.sh`]({{ site.baseurl }}/code/block/bdev-llseek-read-serialize.sh)
+(numbers in §6.5). `sysrq-w` while 4 `dd` run, 3 samples, top frames of
+each blocked `dd`:
+
+```
+6 x  rwsem_down_write_slowpath < down_write < blkdev_llseek < ksys_lseek        #2
+3 x  folio_wait_bit_common < filemap_update_page < filemap_get_pages < filemap_read   #1
+1 x  rwsem_down_read_slowpath < down_read < blkdev_read_iter < vfs_read         #3
+```
+
+The last line is a `read()` queued behind a waiting `lseek()`.
+
+## 6.3 Analysis
+
+```
+N processes take N times as long
+ └─ why?   one read in flight; the others sleep in blkdev_llseek()     (§6.2)
+ └─ why does lseek() sleep?
+           blkdev_llseek(): inode_lock(bd_inode), exclusive         block/fops.c:592
+           a reader holds it shared until its I/O is done:
+             blkdev_read_iter(): lock shared, then filemap_read()   block/fops.c:880-893
+ └─ why do reads not overlap between two lseek()s?
+           rwsem fast path fails when anybody waits          kernel/locking/rwsem.c:128
+           slow path: no stealing while readers own it       kernel/locking/rwsem.c:1029
+           → the next read() queues behind the waiting lseek()
+ └─ why does read() hold i_rwsem?
+           c0e473a0d226 (v6.15): set_blocksize() must not change i_blkbits and
+           the folio order under a reader (crash: 8 KiB blocks on 4 KiB pages)
+ └─ why does lseek() take i_rwsem?
+           no reason since v3.11: before 5d48f3a2de56 ("block_dev: switch to
+           fixed_size_llseek()") block_llseek() updated f_pos by hand under
+           i_mutex; the conversion kept the mutex
+```
+
+Who takes the device inode's `i_rwsem` (all proven from the code):
+
+| function | mode | when | `file:line` |
+|---|---|---|---|
+| `blkdev_read_iter()`, buffered | shared, across the I/O | every read | `block/fops.c:880-893` |
+| `blkdev_splice_read()` | shared | every splice | `block/fops.c:911` |
+| `blkdev_buffered_write()` | shared | every buffered write | `block/fops.c:734` |
+| **`blkdev_llseek()`** | **exclusive** | **every `lseek()`** | `block/fops.c:592` |
+| `set_blocksize()` | exclusive | mount, `BLKBSZSET` | `block/bdev.c:202` |
+| `blkdev_fallocate()` | exclusive | rare | `block/fops.c:960` |
+| `blk_ioctl_discard()`, `_secure_erase()`, `_zeroout()` | exclusive | rare | `block/ioctl.c:147, :196, :235` |
+| `blkdev_reset_zone()` | exclusive | rare | `block/blk-zoned.c:546` |
+
+`blkdev_llseek()` is the only exclusive user on a hot path.
+
+**Why not exactly N times.** When a reader reaches the head of the rwsem
+queue, all queued readers get the lock together, past the writers
+(phase-fair wakeup, `kernel/locking/rwsem.c:505-514`). So reads that
+queued at the same time overlap. How many depends on timing: the report's
+`dd` loop got close to N×, the Python loop in §6.5 gets 2.5× at N=4.
+
+**Why it usually works.** Before v6.15 no hot path took this lock, so the
+lock in `lseek()` was always free. Now it hurts only when all of these
+meet:
+
+| condition | why it matters | not affected |
+|---|---|---|
+| several processes or threads on one device | one device inode, one `i_rwsem` | a second mapping of the same image |
+| `lseek()` + `read()` | `lseek()` takes the lock exclusive | `pread()` |
+| buffered I/O | only buffered reads hold the lock | `O_DIRECT` |
+| slow device | the lock is held as long as the I/O | fast NVMe hides it |
+
+`dd skip=` on RBD over HDDs has all four.
+
+## 6.4 Fix
+
+The report's diff
+([`bdev-llseek-no-i_rwsem.diff`]({{ site.baseurl }}/code/block/bdev-llseek-no-i_rwsem.diff),
+tabs restored):
+
+```c
+ static loff_t blkdev_llseek(struct file *file, loff_t offset, int whence)
+ {
+ 	struct inode *bd_inode = bdev_file_inode(file);
+-	loff_t retval;
+
+-	inode_lock(bd_inode);
+-	retval = fixed_size_llseek(file, offset, whence, i_size_read(bd_inode));
+-	inode_unlock(bd_inode);
+-	return retval;
++	return fixed_size_llseek(file, offset, whence, i_size_read(bd_inode));
+ }
+```
+
+**Why it is safe.** What `lseek()` touches, and what protects it without
+`i_rwsem`:
+
+| state | protected by | evidence |
+|---|---|---|
+| device size, `i_size` | written under `bd_size_lock`; `i_size_read()` needs no lock, also on 32-bit (seqcount) | `bdev_set_nr_sectors()`, `block/bdev.c:532` |
+| `f_pos`, `SEEK_CUR` | `file->f_lock`: a device file has no `FMODE_ATOMIC_POS`, so `file_seek_cur_needs_f_lock()` is true | `fs/open.c:968`, `fs/file.c:1388`, `fs/read_write.c:180-181` |
+| `f_pos`, `SEEK_SET` / `SEEK_END` | nothing, by design, as for any file without `f_pos_lock` | `fs/read_write.c:155-157` |
+| block size, folio order, page cache (what `c0e473a0d226` protects) | not touched by `lseek()` | — |
+
+The lock never ordered `lseek()` against `read()` either: `ksys_read()`
+stores `f_pos` after `vfs_read()` returns, outside `i_rwsem`
+(`fs/read_write.c:697-698`).
+
+**Alternatives.**
+
+| alternative | why not |
+|---|---|
+| `inode_lock_shared()` in `blkdev_llseek()` | ends the convoy too, but keeps a lock that protects nothing |
+| in `blkdev_read_iter()`, hold `i_rwsem` only while folios are set up, not during the I/O | changes the `c0e473a0d226` design inside `filemap_read()`; too big for stable |
+| tell users to use `pread()` | it is a regression; `dd skip=` and many tools use `lseek()` |
+
+**What stays.** The rare exclusive users (`set_blocksize()`, discard,
+zero-out, fallocate, zone reset) still wait for all reads in flight, and
+new reads wait behind them. That is the cost of `c0e473a0d226`, and
+acceptable for admin operations.
+
+**For the reply.** Analysis and diff are correct. To post it:
+
+- send it with `git send-email` or b4: the mail turned tabs into spaces,
+  so the diff does not apply as posted;
+- add `Signed-off-by:`, `Fixes: c0e473a0d226`, `Cc: stable@vger.kernel.org`,
+  `Reported-by:` Théophile Bastian, `Link:` to the ceph-users thread; Cc
+  Darrick Wong and Christoph Hellwig (author and reviewer of `c0e473a0d226`);
+- the commit message should give the three reasons in the table above;
+- the report's `SEEK_DATA`/`SEEK_HOLE` check proves nothing:
+  `fixed_size_llseek()` returns `-EINVAL` for both, before and after
+  (`fs/read_write.c:264-272`).
+
+## 6.5 Validation
+
+[`bdev-llseek-read-serialize.sh`]({{ site.baseurl }}/code/block/bdev-llseek-read-serialize.sh)
+in vmtest: 2 vCPUs, 3 GiB, lockdep on. Same tree, `36727e33dc6a` stock
+vs. + [the diff]({{ site.baseurl }}/code/block/bdev-llseek-no-i_rwsem.diff).
+Timing: wall time per process, 20 reads of 100 KiB, 100 ms dm-delay; one
+Python process per worker with a start barrier, so exec time does not
+count.
+
+| test | stock | + fix |
+|---|---|---|
+| 1 × `lseek()`+`read()` | 2.4 s | 2.0 s |
+| 4 × `lseek()`+`read()` | **5.4–6.1 s** | 2.0 s |
+| 8 × `lseek()`+`read()` | **9.5–10.5 s** | 2.0–2.1 s |
+| 4 × `lseek()`+`read()`, `O_DIRECT` | 2.1 s | 2.1 s |
+| 4 × `pread()`, no `lseek()` | 2.1 s | 2.1 s |
+| `sysrq-w`, 4 × `dd`, 3 samples (`stacks`) | 6 in `blkdev_llseek()`, 3 in I/O, 1 `read()` behind a waiting `lseek()` | 12 in I/O, none in `blkdev_llseek()` |
+| `lseek()` results, 12 cases, every whence, in and out of range (`stress`) | baseline | identical |
+| 60 s: 8 × `lseek()`+`read()`, buffered writes, `BLKBSZSET`, resize, discard (`stress`) | no warning; 1386 `BLKBSZSET` | no warning; 1836 `BLKBSZSET` |
+
+Not run: blktests, xfstests, 32-bit.
+
+## 6.6 Takeaways
+
+- **A lock held across I/O changes every other user of that lock.** When a
+  commit makes a lock wait for I/O, check each exclusive user: a cheap one
+  on a hot path becomes a convoy.
+- **An rwsem is fair: one waiting writer stops all new readers.** Shared
+  readers plus one frequent writer run almost one at a time.
+- **Old locks outlive their reason.** This one lost its job in v3.11 and
+  cost nothing until v6.15 made it contended.
+- **Controls find the cause fast.** `pread()`, `O_DIRECT` and a second
+  mapping each remove one condition; together they point at the device
+  inode lock before any stack trace.
