@@ -1,7 +1,7 @@
 ---
 title: "Ceph Tracker Notes"
 category: storage
-tags: [ceph, bluestore, bluefs, aio, eventfd, io500, write_v2, deferred, tracker, debugging, wal, ebpf, network, tcp, checksum, clone, libaio, posix-aio, freebsd, asan, containers, osd, messenger, throttle, mclock, latency, lease, peering, laggy, rdma, rgw, s3, ec, cuobject, page-cache, o_direct, bfq, scheduler, wfq, qos, elevator, prioritycache, autotuner, osd_memory_target]
+tags: [ceph, bluestore, bluefs, aio, eventfd, io500, write_v2, deferred, tracker, debugging, wal, ebpf, network, tcp, checksum, clone, libaio, posix-aio, freebsd, asan, containers, osd, messenger, throttle, mclock, latency, lease, peering, laggy, rdma, rgw, s3, ec, cuobject, page-cache, o_direct, bfq, scheduler, wfq, qos, elevator, prioritycache, autotuner, osd_memory_target, crimson, seastar, cpu-affinity, smt, l3-cache]
 ---
 
 * TOC
@@ -20,6 +20,7 @@ Issues are grouped by the component where the root cause lives:
 | II | OSD | 11–14 |
 | III | Messenger and the cluster network | 15–16 |
 | IV | RGW | 17 |
+| V | Crimson OSD | 18 |
 
 # Part I — BlueStore and BlueFS
 
@@ -7547,5 +7548,250 @@ get_obj_data.rdma_slots    RGW            per-stripe results, logical order
 10. **Still an RFC:** no benchmark numbers, crimson out of scope, EC-direct
     sparse reads inline, and the multi-initiator single-window pattern
     awaits a 2-OSD hardware PoC on ConnectX-5+.
+
+# Part V — Crimson OSD
+
+## 18. PR #75473 — `crimson_cpu_placement`: a Crimson OSD that pins its own reactors
+
+[PR #75473](https://github.com/ceph/ceph/pull/75473) · by Dan van der Ster,
+3 commits at `c56436dd4de` (base main `ceea1fd2cfd`), tracker
+[#84567](https://tracker.ceph.com/issues/84567) · affects: Crimson OSDs with
+`crimson_cpu_placement` set to `auto` or `auto_whole_cores` (default `none`
+changes nothing) · component: `src/common/cpu_placement.cc`,
+`src/crimson/osd` · Status: open; I reviewed it and ran it on a 2-socket
+EPYC 9124 box (8 L3 domains, SMT) on 2026-12-17. Findings below are mine and
+are not posted on the PR yet.
+
+### 18.1 The story in one view
+
+A Crimson OSD runs one reactor thread per CPU. Today the reactors float
+unless the admin writes a `crimson_cpu_set` for every OSD. The PR lets each
+OSD pick its own CPUs from the host topology and claim them with lock
+files. The idea works. Three things hold it back: OSDs that start together
+can pick the same cores, BlueStore threads all land on one CPU, and the
+default fill order did not win in my runs.
+
+```
+    early-config child             parent crimson-osd             run_dir
+    ------------------             ------------------             -------
+#1  read config from mon
+    crimson_cpu_num = N
+    placement = auto      ──────►  auto_cpu_num = N
+#2                                 read /sys: core, L3, NUMA
+                                   of every allowed cpu
+#3                                 flock EVERY free core   ────►  cpu-core-<n>.lock
+#4                                 choose N cpus:
+                                   emptiest L3 first,
+                                   cores, then SMT siblings
+#5                                 unlock cores not chosen ────►  (kept locks live
+                                                                   as long as the OSD)
+#6                                 "--smp N"  becomes
+                                   "--cpuset a,b,.. --thread-affinity 1"
+#7                                 seastar pins reactor i to cpu i
+                                   BlueStore threads inherit
+                                   reactor 0's single cpu   ✗
+#8  fix: one host lock around #3–#5; give alien threads their own cpus
+```
+
+1. **Normal path (#1–#6).** The child only reports the reactor count. The
+   parent picks the CPUs, so the locks live as long as the OSD. A crashed
+   OSD frees its cores because `flock` dies with the process.
+2. **Where it breaks, part 1 (#3, #5).** Between #3 and #5 one OSD holds
+   the lock of every free core. A second OSD starting in that window sees
+   no free core and falls back to sharing (§18.4).
+3. **Where it breaks, part 2 (#7).** `--thread-affinity 1` pins reactor 0
+   to one CPU. The BlueStore thread pool is created from that reactor and
+   inherits its mask (§18.5).
+4. **Cost.** Two OSDs on four cores with twelve cores idle; BlueStore random
+   reads down 43% against no pinning at all.
+5. **The fix (#8).** Serialize the claim with one host-wide lock, and place
+   the alien threads on purpose (§18.7).
+
+Map: §18.2 shows what the PR adds, §18.3 shows it working, §18.4 and §18.5
+prove the two breaks, §18.6 measures the gain.
+
+### 18.2 What the PR adds
+
+| Commit | What | Size |
+|---|---|---|
+| `5792df459cb` | `src/script/placebench`: microbenchmark behind the fill order | +488 |
+| `935435c6f69` | `common/cpu_placement`: read topology, choose, claim; 7 unit tests | +523 |
+| `c56436dd4de` | `crimson_cpu_placement` option, wired into `crimson-osd` startup | +111 |
+
+Two fill orders, shown for 8 reactors on a host where one L3 has 4 cores
+with SMT (cpu `n` and `n+32` are siblings):
+
+```
+  L3 domain A                    L3 domain B
+  core:    0    1    2    3      4    5    6    7
+  sibling: 32   33   34   35     36   37   38   39
+
+  auto              [0 1 2 3] + [32 33 34 35]      one L3, cores then siblings
+  auto_whole_cores  [0 1 2 3] + [4 5 6 7]          two L3s, no siblings
+```
+
+`auto` keeps reactors close (cheap hand-off, shared cache). `auto_whole_cores`
+gives every reactor a full core. With 4 reactors or fewer both give the same
+CPUs here.
+
+Other rules: the affinity mask from `sched_getaffinity` is respected, an OSD
+prefers the L3 with the most free cores, and when no core is free it shares
+one instead of failing to start.
+
+### 18.3 It works when OSDs start one by one
+
+Four OSDs, 4 reactors each, allowed CPUs 0-15,32-47 (socket 0), started by
+`vstart.sh` one after another:
+
+| OSD | `none` | `auto` |
+|---|---|---|
+| osd.0 | 0-15,32-47 (floating) | 0 1 2 3 |
+| osd.1 | 0-15,32-47 | 4 5 6 7 |
+| osd.2 | 0-15,32-47 | 8 9 10 11 |
+| osd.3 | 0-15,32-47 | 12 13 14 15 |
+
+Each OSD gets one L3 for itself, and logs
+`cpu placement: reactors on cpus 12,13,14,15 (4 core lock(s) held)`. The 7
+unit tests pass.
+
+### 18.4 Break 1: OSDs that start together share cores
+
+`claim()` locks every free core first and gives back the unused ones later:
+
+```
+   osd.0                                osd.1
+   -----                                -----
+   lock core 0..15  (all free)
+                                        try core 0..15: all "taken"
+   choose 0-3                           no free core -> share: take 0-3
+   unlock 4..15                         (holds 0 locks)
+   pinned to 0-3                        pinned to 0-3      12 cores idle
+```
+
+Same four OSDs as §18.3, but started at the same moment (three rounds):
+
+| Round | osd.0 | osd.1 | osd.2 | osd.3 |
+|---|---|---|---|---|
+| 1 | 12-15 | 4-7 | 8-11 | 0-3 |
+| 2 | **0-3** | 4-7 | **0-3** (0 locks) | 14,15,46,47 |
+| 3 | **0-3** (0 locks) | **0-3** | 4-7 | 8-11 |
+
+Two rounds out of three end with two OSDs on the same four CPUs. This is the
+normal case at host boot, when systemd starts all OSDs together. An OSD that
+shares holds no lock, so later OSDs cannot see it either.
+
+A standalone build of `cpu_placement.cc` shows the same with 8 processes of 4
+CPUs: every one of 5 rounds had three or four processes on CPUs 0-3.
+
+### 18.5 Break 2: BlueStore threads all land on one CPU
+
+Thread affinity of one OSD with BlueStore (alienstore), 4 reactors:
+
+| Threads | `none` | `auto` |
+|---|---|---|
+| `reactor-0..3` | 0-15,32-47 | 0, 1, 2, 3 (one each) |
+| 7 × `alien-store-tp` | 0-15,32-47 | **0** |
+| 4 × `bstore_aio` | 0-15,32-47 | **0** |
+| 4 × `rocksdb:low/high` | 0-15,32-47 | **0** |
+
+The alien thread pool pins itself only when `crimson_bluestore_cpu_set` is
+set. Otherwise its threads inherit the mask of the thread that creates them.
+Before the PR that mask was "all allowed CPUs". With `auto` it is reactor 0's
+single CPU, so 15 BlueStore threads and reactor 0 fight for one CPU.
+
+This is a design gap, not a typo: the PR has to decide where these threads
+go.
+
+### 18.6 Is it effective?
+
+Box: 2 × EPYC 9124 (16 cores, SMT, 4 cores per L3, every L3 is its own NUMA
+node). OSDs on socket 0, four `rados bench` clients (4K, 32 threads each,
+10 s) on socket 1. IOPS are the sum of the four clients.
+
+| Setup | Metric | `none` | `auto` | `auto_whole_cores` |
+|---|---|---|---|---|
+| cyanstore, 4 OSD × 4 reactors (mean of 2) | write | 79.9k | 86.2k (+8%) | 85.4k |
+| | rand read | 277.7k | 319.3k (+15%) | 319.6k |
+| cyanstore, 2 OSD × 8 reactors (median of 5) | write | 80.0k | 78.4k (−2%) | 84.6k (+6%) |
+| | rand read | 238.1k | 223.9k (−6%) | 243.6k (+2%) |
+| BlueStore, 2 OSD × 4 reactors (mean of 2) | write | 10.6k | 9.5k (−10%) | not run |
+| | rand read | 120.8k | 69.1k (−43%) | not run |
+
+Reading the table:
+
+- **Reactors fit in one L3's cores: a real gain**, +8% to +15%.
+- **Reactors need SMT siblings: no gain from `auto`.** It used 4 cores plus
+  their siblings and left 8 of the 16 allowed cores idle. `auto_whole_cores`
+  was slightly ahead. These runs are noisy (one setting swung between 114k
+  and 248k), so the ranking is weak.
+- **BlueStore: worse than doing nothing**, because of §18.5.
+
+The fill order comes from the PR's `placebench`. I reran it on this box:
+
+| placebench cell | Result here | Says |
+|---|---|---|
+| two SMT threads / two cores | 0.92x | siblings are almost as good as cores |
+| hand-off to another L3 / same L3 | 196 ns vs 42 ns | crossing an L3 costs 4.6x |
+| two daemons in one L3 / split | 0.90x | sharing an L3 costs 10% |
+| ring over two L3s / one L3 with SMT | 0.78x | packing wins |
+
+So the microbenchmark says "pack", but `crimson-osd` did not get faster from
+packing. A synthetic hand-off ring is not an OSD. The PR itself lists
+"`crimson-osd` throughput on multi-L3 hardware" as not measured.
+
+Limits of my numbers: cyanstore is in-memory, BlueStore ran on file-backed
+devices, runs were 10 s, and the clients shared the host.
+
+### 18.7 Review points
+
+Ordered by weight. "Shown" means I reproduced it.
+
+| # | Problem | Suggested fix | Shown |
+|---|---|---|---|
+| 1 | Simultaneous start: OSDs share cores (§18.4) | one host-wide lock around the claim, or choose first and lock only what is kept | real OSD |
+| 2 | BlueStore threads pinned to reactor 0's CPU (§18.5) | choose CPUs for alien threads too, or refuse `auto` when `crimson_bluestore_cpu_set` is unset | real OSD |
+| 3 | Default fill order not backed by OSD numbers (§18.6) | measure `crimson-osd`, or make `auto_whole_cores` the default | real OSD, noisy |
+| 4 | Lock file cannot be opened: all OSDs silently pick the same first CPUs | warn and stay unpinned | standalone |
+| 5 | Root-created lock files (0644, opened `O_RDWR`) give `EACCES` to a non-root OSD, which then hits #4 | open with `O_RDONLY` and `O_CREAT` | standalone |
+| 6 | Claim fails (`-ERANGE`): OSD runs unpinned but keeps the core locks | close the fds on the error path | standalone |
+| 7 | Host full: every extra OSD lands on the same lowest cores | spread the fallback, or leave it unpinned | standalone |
+| 8 | Lock named after the first *allowed* thread, so OSDs with different masks both claim one physical core | name the lock after the core id | standalone |
+| 9 | A sysfs error while iterating throws and aborts startup | iterate with `increment(ec)` | code reading |
+
+`vstart.sh --crimson-balance-cpu` already computes a `crimson_cpu_set` per OSD
+from outside. The PR moves that choice into the OSD, which is what cephadm
+hosts need; the cover letter could say so.
+
+### 18.8 Takeaways
+
+1. **The approach is doable.** Reading `/sys`, choosing by L3 and SMT, and
+   rewriting `--smp` into `--cpuset` all work in a real `crimson-osd`.
+2. **"Lock everything, then release" is not a claim protocol.** A try-lock
+   that briefly over-locks makes every concurrent starter see a full host.
+3. **Pinning the reactors pins everything created from them.** Any thread
+   pool that inherits affinity must be placed on purpose.
+4. **A failure path that still pins is worse than no pinning.** When the
+   lock dir is missing or the host is full, all OSDs pile onto the same
+   lowest CPUs.
+5. **A microbenchmark picks a hypothesis, not a default.** `placebench`
+   favours packing; the OSD on the same box did not.
+6. **Test the boot case.** "Two OSDs started by hand" hides the race that
+   "all OSDs started by systemd" hits most of the time.
+
+#### Code references
+
+At the PR tip `c56436dd4de`:
+
+- `src/common/cpu_placement.cc:49` `load_topology()`, `:91`
+  `group_domains()`, `:117` `choose()`
+- `src/common/cpu_placement.cc:158` `try_lock_core()` (`:164` the
+  `O_RDWR | O_CREAT` open), `:178` `claim()` (`:196` locks every free core,
+  `:208` sorts domains by free cores, `:257` returns `-ERANGE`)
+- `src/crimson/osd/main_config_bootstrap_helpers.cc:265` child reports
+  `auto_cpu_num`, `:403` `apply_cpu_placement()`, `:434` the `--cpuset`
+  rewrite
+- `src/crimson/osd/main.cc:93` the call in the parent
+- `src/crimson/os/alienstore/thread_pool.cc:27` alien threads pin only when
+  a cpuset is given
 
 {% include mermaid.html %}
