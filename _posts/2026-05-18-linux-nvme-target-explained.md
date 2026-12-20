@@ -822,6 +822,41 @@ challenge C2 in REPLY. The target answers with R2 inside SUCCESS1. The
 host checks R2 and sends SUCCESS2. Only then does the target mark the
 queue as authenticated.
 
+**Note: DH group selection does not work as intended.** In NEGOTIATE
+the host lists the DH groups it supports. The target should pick one
+from that list, and prefer its own `dhchap_dhgroup`. The hash loop in
+`nvmet_auth_negotiate()` does this. The DH group loop has its test the
+wrong way round:
+
+| Loop | Stops at the first host entry that … | Then uses |
+|------|--------------------------------------|-----------|
+| Hash | **equals** the configured hash | That hash. If none match, the first usable hash the host offered. |
+| DH group | **differs from** the configured group | Still the configured group. The entry it stopped at is never used. |
+
+So the target almost always keeps its configured group, whether or not
+the host offered it. The fallback only runs when every offered group
+equals the configured one. Running the loop from Linux 7.4-rc6 with small
+stubs gives:
+
+| Host offers | Target `dhchap_dhgroup` | nvmet picks | Right? |
+|-------------|-------------------------|-------------|--------|
+| All six groups (Linux host) | `ffdhe3072` | `ffdhe3072` | Yes |
+| All but `null` (Linux host with `--concat`) | `null` (the default) | `null`, then NEGOTIATE fails | No: `null` was not offered |
+| Only `ffdhe2048` | `ffdhe3072` | `ffdhe3072` | No: not offered |
+| Only `null` | `null` | Error: "no usable DH group" | No: both sides want `null` |
+
+A Linux host offers every group, so plain DH-HMAC-CHAP works. The
+`--concat` row is why you must set `dhchap_dhgroup` on the target for
+§9.8. A host that offers only some groups can be given one it never
+asked for. The code has been like this since DH-HMAC-CHAP support was
+added in 2022.
+
+Changing `!=` to `==` fixes the choice, but not the key. The target
+builds its DH key once, at connect time, for the configured group
+(`nvmet_setup_dhgroup()`). Today the fallback can only "pick" that same
+group, so this never mattered. A full fix must also rebuild the DH key
+when the fallback picks a different group.
+
 ### 9.4 What goes into the HMAC
 
 R1 and R2 are plain HMACs. This table shows what goes into them.
