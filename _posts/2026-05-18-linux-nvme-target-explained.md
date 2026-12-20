@@ -699,29 +699,236 @@ state lives in `nvmet_port->ana_state[grpid]`.
 
 ## 9. Authentication
 
-Optional, gated by `CONFIG_NVME_TARGET_AUTH`. The mechanism is
-**DH-HMAC-CHAP** — Diffie-Hellman key exchange followed by HMAC-based
-challenge/response. Source files:
-[`auth.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/auth.c),
-[`fabrics-cmd-auth.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/fabrics-cmd-auth.c).
+Authentication is optional (`CONFIG_NVME_TARGET_AUTH`). The protocol is
+**DH-HMAC-CHAP**. The host proves that it knows a shared secret, but the
+secret itself never goes on the wire. An optional Diffie-Hellman (DH)
+step also gives both sides a fresh session key.
 
-Flow (per queue):
+Only the **admin queue** is authenticated. That is enough, because no
+I/O can run until the admin queue has enabled the controller (§9.7).
+
+### 9.1 Who does what
+
+| File | Role |
+|------|------|
+| [`configfs.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/configfs.c) | Stores the per-host secrets: `hosts/<hostnqn>/dhchap_*` |
+| [`fabrics-cmd.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/fabrics-cmd.c) | Connect reply says "auth required"; Property Set is blocked until auth is done |
+| [`fabrics-cmd-auth.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/fabrics-cmd-auth.c) | The message state machine: handles `AuthSend` and `AuthRecv` |
+| [`auth.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/auth.c) | Target crypto: loads keys, sets up DH, computes and checks HMACs, stores the TLS PSK |
+| [`common/auth.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/auth.c) | Shared with the host (`nvme-auth.ko`): key parsing, HMAC, DH math, PSK derivation |
+| [`common/keyring.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/keyring.c) | The `.nvme` kernel keyring that holds TLS PSKs |
 
 ```
-   Host → Connect                                    target allocates ctrl
-        ←  Connect rsp (auth required)               sq->authenticated = false
-   Host → AuthSend  (NegotiateChallenge)
-        ←  AuthRecv (Challenge + DH params + salts)
-   Host → AuthSend  (Response = HMAC(secret, ...))   target verifies
-        ←  AuthRecv (Success / target's response)
-                                                     sq->authenticated = true
-   Host → I/O commands now accepted
+ Host ─► fabrics-cmd-auth.c ─► auth.c ─────────► common/auth.c ◄─ host/auth.c
+         message state         target keys,      HMAC, DH, PSK     (host side)
+         machine               HMAC check              │
+                                                       ▼
+                                               common/keyring.c
+                                               .nvme keyring (TLS PSK)
 ```
 
-`nvmet_parse_io_cmd()` refuses I/O until `sq->authenticated` flips true.
-Session keys can also be used to set up **TLS 1.3 on TCP** (PSK
-established by the auth exchange), giving in-line encryption for free
-without certificates.
+The host and the target run the same crypto code from `common/`. Only
+the message handling is different on each side.
+
+### 9.2 Setting it up
+
+Target side (configfs):
+
+```bash
+cd /sys/kernel/config/nvmet
+mkdir hosts/$HOSTNQN
+echo "DHHC-1:01:<base64>:" > hosts/$HOSTNQN/dhchap_key       # turns auth on
+echo "DHHC-1:01:<base64>:" > hosts/$HOSTNQN/dhchap_ctrl_key  # optional
+echo "hmac(sha384)"        > hosts/$HOSTNQN/dhchap_hash
+echo "ffdhe3072"           > hosts/$HOSTNQN/dhchap_dhgroup
+echo 0 > subsystems/$SUBNQN/attr_allow_any_host
+ln -s /sys/kernel/config/nvmet/hosts/$HOSTNQN \
+      subsystems/$SUBNQN/allowed_hosts/
+```
+
+Host side (same secrets):
+
+```bash
+nvme connect -t tcp -a 10.0.0.1 -s 4420 -n $SUBNQN --hostnqn=$HOSTNQN \
+     --dhchap-secret="DHHC-1:01:<base64>:" \
+     --dhchap-ctrl-secret="DHHC-1:01:<base64>:"   # only for bidirectional
+```
+
+| configfs file | Meaning | Default |
+|---------------|---------|---------|
+| `dhchap_key` | Host secret. The host must prove it knows this. Setting it turns auth on. | empty (no auth) |
+| `dhchap_ctrl_key` | Controller secret. If set, the target must prove itself too (**bidirectional**). | empty |
+| `dhchap_hash` | HMAC hash: `hmac(sha256)`, `hmac(sha384)` or `hmac(sha512)` | `hmac(sha256)` |
+| `dhchap_dhgroup` | DH group: `null`, `ffdhe2048` … `ffdhe8192` | `null` (no DH) |
+
+A secret looks like `DHHC-1:<t>:<base64>:`. `nvme gen-dhchap-key`
+creates one.
+
+| Part | Meaning |
+|------|---------|
+| `DHHC-1` | Format version |
+| `<t>` | `00` = use the secret as is; `01` / `02` / `03` = first transform it with SHA-256 / 384 / 512 |
+| `<base64>` | 32, 48 or 64 secret bytes, plus a 4-byte CRC-32 |
+
+Auth does not always run. `nvmet_setup_auth()` skips it in these cases:
+
+| Case | Auth runs? | Why |
+|------|-----------|-----|
+| Discovery subsystem | No | Discovery is always open |
+| `attr_allow_any_host = 1` | No | There is no host entry to read keys from |
+| Host has no `dhchap_key` | No | Nothing to check |
+| Queue already on TLS with a configured PSK | No | TLS already proved who the host is |
+| I/O queue (`qid > 0`) | No | Only the admin queue is checked |
+| All other cases | **Yes** | |
+
+### 9.3 The exchange, step by step
+
+NVMe is strictly command/response, so the target cannot push a message
+to the host. The host sends `AuthSend` to deliver its own message, and
+`AuthRecv` to fetch the target's next message.
+
+```
+ Host                                          Target (nvmet)
+  │ Connect (qid 0) ─────────────────────────► nvmet_alloc_ctrl()
+  │                                            └ nvmet_setup_auth(): load keys
+  │ ◄────────────────────── reply, AUTHREQ set  nvmet_connect_result()
+  │
+  │ AuthSend: NEGOTIATE ─────────────────────► nvmet_auth_negotiate()
+  │   "I support hashes {…}, DH groups {…}"    pick the hash and DH group
+  │
+  │ AuthRecv ────────────────────────────────► nvmet_auth_challenge()
+  │ ◄────────────────────────────── CHALLENGE   C1 = random bytes
+  │   hash, DH group, seq number, C1,
+  │   target's DH public value
+  │
+  │ AuthSend: REPLY ─────────────────────────► nvmet_auth_reply()
+  │   R1 = HMAC(…), host's DH public value,    Ks = DH session key
+  │   C2 (bidirectional only)                  check R1 (bad → FAILURE1)
+  │
+  │ AuthRecv ────────────────────────────────► nvmet_auth_success1()
+  │ ◄─────────────────────────────── SUCCESS1   R2 = HMAC(ctrl key, C2 …)
+  │   + R2 (bidirectional only)
+  │
+  │ AuthSend: SUCCESS2 (bidirectional only) ─► sq->authenticated = true
+  │
+  │ Property Set CC.EN = 1 ──────────────────► now allowed
+```
+
+**One-way** (only `dhchap_key` set): the target trusts the host as soon
+as REPLY checks out. SUCCESS1 just tells the host. There is no SUCCESS2.
+
+**Bidirectional** (`dhchap_ctrl_key` also set): the host sends its own
+challenge C2 in REPLY. The target answers with R2 inside SUCCESS1. The
+host checks R2 and sends SUCCESS2. Only then does the target mark the
+queue as authenticated.
+
+### 9.4 What goes into the HMAC
+
+R1 and R2 are plain HMACs. This table shows what goes into them.
+
+| Value | How it is made | Code |
+|-------|----------------|------|
+| Transformed host key | HMAC(host secret, host NQN ‖ "NVMe-over-Fabrics"), skipped when `<t>` is `00` | `nvme_auth_transform_key()` |
+| Session key Ks | Hash(g^xy mod p), only when a DH group is used | `nvme_auth_gen_session_key()` |
+| Challenge used | C1, or Ca = HMAC(Ks, C1) when DH is used | `nvme_auth_augmented_challenge()` |
+| R1 (host proves itself) | HMAC(transformed host key, challenge ‖ seq ‖ TID ‖ SC_C ‖ "HostHost" ‖ host NQN ‖ 0 ‖ subsys NQN) | `nvmet_auth_host_hash()` |
+| R2 (target proves itself) | Same shape, with the controller key (transformed with the subsys NQN), C2, "Controller", subsys NQN, host NQN | `nvmet_auth_ctrl_hash()` |
+
+Three things follow from this table:
+
+- C1 is random every time, so an old R1 cannot be replayed.
+- Both NQNs are inside the HMAC, so R1 only works for this host and this
+  subsystem.
+- With DH group `null` there is no Ks. Auth still works, but there is no
+  session key, so there is no TLS PSK either (§9.8).
+
+The target compares R1 with `crypto_memneq()`, a constant-time compare,
+so timing does not leak how many bytes matched.
+
+### 9.5 The state machine
+
+Each queue keeps its place in `sq->dhchap_step`:
+
+```
+ NEGOTIATE ──ok──► CHALLENGE ──sent──► REPLY ──ok──► SUCCESS1 ──sent──► SUCCESS2
+     │                                   │                               (done)
+     └───bad──────────► FAILURE1 ◄───bad─┘
+                           │ sent to host
+                           ▼
+                 nvmet_ctrl_fatal_error()
+```
+
+"ok" means the target accepted the host's `AuthSend`. "sent" means the
+host fetched the target's message with `AuthRecv`.
+
+A message that does not fit the current step also ends in a fatal
+error. The host then has to connect again.
+
+### 9.6 Timeouts and re-authentication
+
+| Event | What the target does | Code |
+|-------|----------------------|------|
+| Host goes quiet in the middle | After KATO seconds (120 s if KATO is 0), reset the step to NEGOTIATE | `nvmet_auth_expired_work()` |
+| Any failure | Tear down the whole controller | `nvmet_ctrl_fatal_error()` |
+| Host sends NEGOTIATE again later | Re-authenticate, reloading the keys from configfs first | `nvmet_setup_auth(…, reset=true)` |
+
+Re-authentication is how a key change takes effect. Write the new key
+in configfs; the next re-authentication from the host uses it. Until
+then, the old key stays in use.
+
+### 9.7 The gate: how an unauthenticated host is stopped
+
+| Command before auth is done | Result |
+|-----------------------------|--------|
+| Connect (admin queue) | Accepted, reply has `AUTHREQ` set |
+| `AuthSend` / `AuthRecv` | Accepted |
+| Property Set (`CC.EN = 1`) | Refused: `AUTH_REQUIRED` |
+| Normal admin commands (Identify, Get Log Page, …) | Refused: controller not enabled |
+| Any I/O command | Refused: controller not enabled |
+
+So the real gate is one check in `nvmet_execute_prop_set()`. Without
+auth, the host cannot set `CC.EN = 1`. The controller never becomes
+ready (`CSTS.RDY = 0`), and `nvmet_check_ctrl_status()` rejects
+everything else.
+
+This is also why I/O queues need no auth of their own.
+`nvmet_connect_result()` never sets `AUTHREQ` for `qid > 0` ("Do not
+authenticate I/O queues"). An I/O queue still cannot do any I/O until
+the admin queue has enabled the controller.
+
+### 9.8 Bonus: TLS from the auth exchange
+
+On NVMe/TCP, a successful DH-HMAC-CHAP can also produce a **TLS PSK**.
+The host then reconnects over TLS 1.3 with that key. No certificates
+are needed, and nobody has to provision a PSK by hand. The spec calls
+this *secure channel concatenation*.
+
+```
+ Step  Host                                  Target
+ ────  ────────────────────────────────────  ──────────────────────────────
+  1    plain TCP connect, admin queue        accept (no TLS yet)
+  2    DH-HMAC-CHAP with SC_C = NEWTLSPSK    DH group must not be null,
+                                             C2 must be present
+  3    both sides derive the same PSK:       nvmet_auth_insert_psk()
+         PSK = HMAC(Ks, C1 ‖ C2)               → .nvme keyring
+         → digest → HKDF → TLS PSK
+  4    drop the admin queue, connect again   TLS 1.3 handshake with that PSK
+       over TLS ("restart admin queue for
+       secure concatenation")
+  5    enable controller, create I/O queues  all queues now run on TLS
+```
+
+| Requirement | Why |
+|-------------|-----|
+| `CONFIG_NVME_TARGET_TCP_TLS=y` | Otherwise NEGOTIATE with SC_C set fails |
+| Admin queue only | Checked in `nvmet_auth_negotiate()` |
+| DH group is not `null` | The PSK is built from the session key Ks |
+| Host sends C2 (even in one-way mode) | The PSK mixes C1 and C2 |
+| Port: `addr_tsas = tls1.3`, `addr_treq = not required` | Step 1 is a plain TCP connect |
+| Host: `nvme connect --concat` | Asks for secure channel concatenation |
+
+Later, the host can re-authenticate over the TLS connection with
+SC_C = REPLACETLSPSK to roll the PSK.
 
 ---
 
