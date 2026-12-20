@@ -117,7 +117,7 @@ machine down to the physical backend.
 
 NVMe/TCP can attach **CRC32C checksums** to network PDUs, catching bit
 flips a faulty switch or router slips past the TCP checksum. Both are
-negotiated at connection setup (§13.11) and off by default.
+negotiated at connection setup (§14.11) and off by default.
 
 - **HDGST (header digest)** — a 4-byte checksum appended to every PDU
   *header* (command metadata), so routing and config info cannot be
@@ -584,7 +584,7 @@ nvmet_tcp_queue` around a kernel socket. Inbound bytes get parsed into
 NVMe-TCP PDUs (`CapsuleCmd`, `H2CData`, …); each command capsule becomes
 an `nvmet_tcp_cmd` which holds an `nvmet_req`. `queue_response()` serializes
 the CQE into a `RspPDU` and writes it to the socket. TLS handshake hooks
-sit at the front of the queue state machine.
+sit at the front of the queue state machine (§10).
 
 ### Loop transport ([`loop.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/loop.c))
 
@@ -598,7 +598,7 @@ up real fabric hardware.
 Each queue is an RDMA QP. The host's command capsule carries a *keyed
 SGL* — basically "here is a remote key and address, please fetch the data
 yourself." The target then issues RDMA `Read` to pull WRITE data, or RDMA
-`Write` to push READ data, before signalling the CQE with a SEND. §15
+`Write` to push READ data, before signalling the CQE with a SEND. §16
 covers the full design and call trace.
 
 ### PCI-EPF transport ([`pci-epf.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/pci-epf.c))
@@ -967,7 +967,206 @@ SC_C = REPLACETLSPSK to roll the PSK.
 
 ---
 
-## 10. Source Tree Cheat Sheet
+## 10. TLS 1.3
+
+Section 9 proves who the host is, but every byte still crosses the wire
+in clear text. TLS 1.3 encrypts each NVMe/TCP connection. Both sides
+prove they hold the same **pre-shared key (PSK)**. There are no
+certificates.
+
+TLS needs `CONFIG_NVME_TARGET_TCP_TLS` on the target and
+`CONFIG_NVME_TCP_TLS` on the host.
+
+### 10.1 What TLS adds
+
+| | Plain TCP | DH-HMAC-CHAP (§9) | TLS 1.3 |
+|---|---|---|---|
+| Proves who the host is | No | Yes | Yes |
+| Proves who the target is | No | Only if bidirectional | Yes |
+| Encrypts commands and data | No | No | Yes |
+| Stops changes on the wire | No (digests only catch accidents) | No | Yes |
+| Queues covered | — | Admin queue | Every queue |
+| Secret | — | `DHHC-1` key per host | PSK per host + subsystem pair |
+
+On a TLS queue the target does not ask for DH-HMAC-CHAP.
+`nvmet_setup_auth()` and `nvmet_has_auth()` see the PSK and skip it,
+because the PSK already proved who the host is.
+
+### 10.2 Who does what
+
+The kernel does not run the TLS handshake itself. It lends the socket
+to a user-space daemon, `tlshd`, and gets it back with kTLS switched on.
+
+```
+ nvmet-tcp ──(1) socket + keyring──► net/handshake ──(2) netlink──► tlshd
+ (kernel)                            (kernel)                    (user space)
+                                                                      │
+                                                     (3) TLS 1.3 handshake
+                                                         with the host, PSK
+                                                         taken from .nvme
+                                                                      │
+                                                     (4) put the session
+                                                         keys on the socket
+                                                         (kTLS), report done
+                                                                      │
+ nvmet-tcp ◄──(5) done(status, PSK)── net/handshake ◄──(netlink)──────┘
+     │
+     └─► the socket now has kTLS: the kernel encrypts and decrypts records
+```
+
+| Piece | Where | Job |
+|-------|-------|-----|
+| nvmet-tcp | [`target/tcp.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/tcp.c) | Picks TLS or plain for each connection, starts the handshake, checks TLS record types |
+| configfs | [`target/configfs.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/configfs.c) | `addr_tsas` and `addr_treq` for each port |
+| `.nvme` keyring | [`common/keyring.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/keyring.c) | Holds the PSKs. The target always uses this keyring. |
+| net/handshake | [`net/handshake/`](https://elixir.bootlin.com/linux/latest/source/net/handshake) | Passes the socket to user space and back |
+| `tlshd` | [ktls-utils](https://github.com/oracle/ktls-utils) | Runs the handshake. Picks the PSK by the name the host sends. |
+| kTLS | [`net/tls/`](https://elixir.bootlin.com/linux/latest/source/net/tls) | Encrypts and decrypts every record after the handshake |
+
+After the handshake, nvmet-tcp keeps calling the normal socket send and
+receive functions. The PDUs and the call path (§14, §15) stay the same;
+they just travel inside TLS records. The CPU pays for the encryption,
+unless the NIC supports kTLS offload.
+
+### 10.3 Setting it up
+
+Target:
+
+```bash
+# 1. Make a PSK for this host + subsystem pair. This prints the key in
+#    interchange format (NVMeTLSkey-1:01:<base64>:) and stores the
+#    derived "retained" PSK in the .nvme keyring.
+nvme gen-tls-key --hostnqn=$HOSTNQN --subsysnqn=$SUBNQN --insert
+
+# 2. Turn TLS on for the port, before any subsystem is linked to it.
+cd /sys/kernel/config/nvmet/ports/1
+echo tcp      > addr_trtype
+echo ipv4     > addr_adrfam
+echo 10.0.0.1 > addr_traddr
+echo 4420     > addr_trsvcid
+echo tls1.3   > addr_tsas            # addr_treq becomes "required"
+ln -s /sys/kernel/config/nvmet/subsystems/$SUBNQN subsystems/
+
+# 3. Start the handshake daemon.
+systemctl start tlshd
+```
+
+Host (same key, so the same PSK name):
+
+```bash
+nvme check-tls-key --hostnqn=$HOSTNQN --subsysnqn=$SUBNQN \
+     --keydata="NVMeTLSkey-1:01:<base64>:" --insert
+systemctl start tlshd
+nvme connect -t tcp -a 10.0.0.1 -s 4420 -n $SUBNQN --hostnqn=$HOSTNQN --tls
+```
+
+| Port file | Value | Meaning |
+|-----------|-------|---------|
+| `addr_tsas` | `none` | Plain TCP. The default. |
+| `addr_tsas` | `tls1.3` | TLS on. Needs `CONFIG_NVME_TARGET_TCP_TLS` and the `.nvme` keyring. |
+| `addr_treq` | `required` | TLS only. The default once `addr_tsas` is `tls1.3`. |
+| `addr_treq` | `not required` | Plain TCP is accepted too (needed for §9.8). The kernel logs a warning. |
+| `addr_treq` | `not specified` | Refused while TLS is on |
+
+The discovery log page carries `treq` and `tsas` for every port, so
+`nvme discover` tells the host whether a port wants TLS.
+
+### 10.4 One connection, step by step
+
+Each queue (the admin queue and every I/O queue) is its own TCP
+connection, so each one runs its own handshake. The host uses the same
+PSK on every queue: the one the admin queue agreed on.
+
+```
+ Host                                       Target (nvmet-tcp)
+  │ TCP connect ──────────────────────────► nvmet_tcp_alloc_queue()
+  │                                          state = TLS_HANDSHAKE
+  │                                          treq "not required"? Peek at the
+  │                                          first bytes. A plain ICReq means
+  │                                          no TLS: skip to ICReq below.
+  │
+  │ ClientHello (PSK name) ───────────────► nvmet_tcp_tls_handshake()
+  │ ◄──────────────── ServerHello … Finished   tlshd finds the PSK in .nvme
+  │        (TLS 1.3 handshake in tlshd)        timer: 10 s by default
+  │
+  │                                          nvmet_tcp_tls_handshake_done()
+  │                                           PSK → sq->tls_key
+  │                                           state = CONNECTING
+  │
+  │ ICReq (encrypted from here on) ───────► normal NVMe/TCP (§14.11)
+  │ Connect, commands, data ──────────────► kTLS decrypts each record
+```
+
+| What goes wrong | What the target does | Code |
+|-----------------|----------------------|------|
+| Handshake fails (unknown or wrong PSK) | Drops the connection | `nvmet_tcp_tls_handshake_done()` |
+| No answer in time | Cancels the handshake, drops the connection | `nvmet_tcp_tls_handshake_timeout()` |
+| The agreed PSK is gone or revoked | Drops the connection | `nvmet_tcp_tls_key_lookup()` |
+| Fatal TLS alert later on | Closes the queue | `nvmet_tcp_tls_record_ok()` |
+
+### 10.5 Which hosts a port accepts
+
+| `addr_tsas` | `addr_treq` | Plain TCP host | TLS host |
+|-------------|-------------|----------------|----------|
+| `none` | — | Accepted | Refused: "unexpected pdu type" |
+| `tls1.3` | `required` | Refused: the handshake fails or times out | Accepted |
+| `tls1.3` | `not required` | Accepted | Accepted |
+
+With `not required`, `nvmet_tcp_try_peek_pdu()` looks at the first
+bytes without taking them (`MSG_PEEK`). If they form an ICReq header,
+the connection stays plain. Anything else goes to the TLS handshake.
+
+### 10.6 PSK names
+
+`tlshd` finds a PSK by its name, the TLS *PSK identity*. The host sends
+it in ClientHello, and the target looks up the same string in `.nvme`:
+
+```
+NVMe<v><R|G><hh> <hostnqn> <subnqn> [<digest>]
+```
+
+| Part | Meaning |
+|------|---------|
+| `<v>` | Identity version. `0` = NVMe/TCP 1.0c. `1` = NVMe/TCP 2.0, which adds `<digest>` at the end. |
+| `R` / `G` | **R**etained: made by the admin (`nvme gen-tls-key`). **G**enerated: made by DH-HMAC-CHAP (§9.8). |
+| `<hh>` | Hash: `01` = SHA-256, `02` = SHA-384 |
+| `<hostnqn> <subnqn>` | The host and subsystem pair this key is for |
+
+If the host has several PSKs for the same pair, `nvme_tls_psk_default()`
+takes the first one it finds in this order:
+
+```
+ retained:  v1 SHA-384 ► v1 SHA-256 ► v0 SHA-384 ► v0 SHA-256
+            ▼
+ generated: v1 SHA-384 ► v1 SHA-256 ► v0 SHA-384 ► v0 SHA-256
+```
+
+`nvme connect --tls-key=<key>` skips this search. The target makes no
+choice of its own. It uses whatever name the host sent, if `.nvme` has
+it.
+
+### 10.7 TLS with or without DH-HMAC-CHAP
+
+| Setup | Admin queue | I/O queues | PSK |
+|-------|-------------|------------|-----|
+| TLS (with or without `dhchap_key`) | TLS; the target does not ask for DH-HMAC-CHAP | TLS | Retained |
+| DH-HMAC-CHAP only (§9) | DH-HMAC-CHAP, not encrypted | Plain TCP | — |
+| Secure concatenation (§9.8) | DH-HMAC-CHAP on plain TCP, then reconnect with TLS | TLS | Generated |
+
+### 10.8 Checking and debugging
+
+| Question | Where to look |
+|----------|---------------|
+| Is this controller on TLS? | `dmesg`: "Created nvm controller 1 for subsystem … for NQN …, TLS." |
+| Which PSK does it use? | `/sys/kernel/debug/nvmet/<subnqn>/ctrl<N>/tls_key` (key serial), and `tls_concat` |
+| Which PSKs exist? | `grep NVMe /proc/keys` (as root) |
+| Is the handshake too slow? | `dmesg`: "TLS handshake timeout". Raise `/sys/module/nvmet_tcp/parameters/tls_handshake_timeout` (seconds). |
+| Why did the handshake fail? | `journalctl -u tlshd`. Raise `loglevel` under `[debug]` in tlshd's config file. |
+| Did the host send a TLS alert? | `dmesg`: "queue N: TLS Alert desc D" |
+
+---
+
+## 11. Source Tree Cheat Sheet
 
 | File | LOC | Role |
 |------|-----|------|
@@ -997,7 +1196,7 @@ reflection of how cleanly the transport/backend split was drawn.
 
 ---
 
-## 11. Going Userspace: a Zero-Copy NVMe Target with io_uring + AF_XDP
+## 12. Going Userspace: a Zero-Copy NVMe Target with io_uring + AF_XDP
 
 Everything above lives in the kernel. But there is a parallel universe —
 **userspace NVMe targets** — where the same protocol is served by a
@@ -1021,7 +1220,7 @@ When you make those two interfaces share **the same memory**, you get an
 end-to-end zero-copy data path with no kernel networking stack on the
 hot path.
 
-### 11.1 Why userspace at all?
+### 12.1 Why userspace at all?
 
 | Pain point in kernel `nvmet`                | Userspace win                     |
 |---------------------------------------------|-----------------------------------|
@@ -1034,7 +1233,7 @@ hot path.
 The price is fragility: you own NIC reset, page pinning lifetimes,
 hugepage allocation, and NUMA placement.
 
-### 11.2 The data path at 30,000 feet
+### 12.2 The data path at 30,000 feet
 
 ```
                 ┌────────────────────────────────────────────────────┐
@@ -1075,7 +1274,7 @@ The userspace worker thread:
 No `read()`, no `recv()`, no `memcpy()` on the data path. The CPU only
 touches PDU headers.
 
-### 11.3 The storage half: io_uring done right
+### 12.3 The storage half: io_uring done right
 
 Three `io_uring` features matter for this design:
 
@@ -1107,7 +1306,7 @@ without the kernel hop. Useful when the local drive's command set
 already matches what the remote host requests (vendor specific opcodes,
 ZNS, KV).
 
-### 11.4 The network half: AF_XDP with zero-copy mode
+### 12.4 The network half: AF_XDP with zero-copy mode
 
 ```c
 struct xsk_umem_config ucfg = {
@@ -1144,7 +1343,7 @@ int nvme_tcp_filter(struct xdp_md *ctx)
 With `XDP_ZEROCOPY`, the NIC's RX descriptor ring is populated with UMEM
 chunk addresses; no `skb` is ever allocated for redirected frames.
 
-### 11.5 The hard part: TCP framing
+### 12.5 The hard part: TCP framing
 
 A `WRITE` capsule may carry a 16 KB data block. That block will be split
 by TCP into multiple segments, each landing in a separate UMEM chunk —
@@ -1169,7 +1368,7 @@ Three options, in increasing order of complexity:
 Option (1) is the sweet spot for an "io_uring + AF_XDP" prototype: you
 get true zero-copy with a few hundred lines of TCP state machine.
 
-### 11.6 Completion path
+### 12.6 Completion path
 
 Sending a response is symmetric:
 
@@ -1197,7 +1396,7 @@ sendto(xsk_fd, NULL, 0, MSG_DONTWAIT, NULL, 0);   /* kick TX */
 The same physical pages that the SSD DMA'd into are now DMA'd back out
 by the NIC. The CPU only wrote 24 bytes of header.
 
-### 11.7 Where this design lands
+### 12.7 Where this design lands
 
 | Concern                | SPDK (DPDK+TCP)        | io_uring + AF_XDP      | Kernel `nvmet-tcp`         |
 |------------------------|------------------------|------------------------|----------------------------|
@@ -1213,7 +1412,7 @@ The `io_uring + AF_XDP` design is the **interesting middle ground**:
 near-SPDK performance, but you keep the kernel's NIC and block drivers,
 and most of your code is application logic — not driver re-implementation.
 
-### 11.8 Practical hints if you build one
+### 12.8 Practical hints if you build one
 
 - **Hugepages, always.** 2 MB pages give you 512 UMEM chunks per page;
   fewer TLB misses on the NIC's IOMMU walk.
@@ -1231,7 +1430,7 @@ and most of your code is application logic — not driver re-implementation.
   register the *full* UMEM in each — registration is cheap and lets any
   worker complete I/O on any buffer.
 
-### 11.9 What's still missing
+### 12.9 What's still missing
 
 A few features kernel `nvmet` gives you for free and a userspace target
 must reimplement:
@@ -1252,13 +1451,13 @@ target rivals `nvmet` in size.
 
 ---
 
-## 12. Benchmarking Methodology
+## 13. Benchmarking Methodology
 
 An NVMe target — kernel or userspace — is only as credible as the
 numbers you publish for it. The measurement setup is at least as easy
 to get wrong as the implementation, and the failure modes are sneakier.
 
-### 12.1 What to measure, in priority order
+### 13.1 What to measure, in priority order
 
 1. **Tail latency at fixed sub-saturation load** — p99, p99.9, p99.99 at
    ~70 % of peak. This is the engineering number.
@@ -1273,7 +1472,7 @@ is too coarse — request your own:
 --percentile_list=50:90:99:99.9:99.99
 ```
 
-### 12.2 Topology — pick three points on the curve
+### 13.2 Topology — pick three points on the curve
 
 ```
 A) nvme-loop                  no NIC, no TCP   → measures bare nvmet core
@@ -1286,7 +1485,7 @@ backend ceiling, and (B) is the one you ship. **Skip nvmet-tcp over
 `lo`** — it has none of the interesting NIC behaviors and the numbers
 look better than reality.
 
-### 12.3 Eliminate the noise floor first
+### 13.3 Eliminate the noise floor first
 
 The single biggest source of variance on a modern server is power
 management, not your code. Before *any* measurement run:
@@ -1321,7 +1520,7 @@ For sub-microsecond claims, also:
 - `echo never > /sys/kernel/mm/transparent_hugepage/defrag` to stop
   compaction stalls
 
-### 12.4 Tooling
+### 13.4 Tooling
 
 | Tool | Use for |
 |------|---------|
@@ -1338,7 +1537,7 @@ Use `t/io_uring` (not plain `fio --ioengine=io_uring`) when you want to
 attribute observed latency to the **target** rather than the host
 driver. It strips fio of everything except the submit/complete loop.
 
-### 12.5 Backend choice and SSD preconditioning
+### 13.5 Backend choice and SSD preconditioning
 
 To measure target overhead in isolation, use `null_blk` as backend:
 
@@ -1362,7 +1561,7 @@ fio --name=precond --filename=/dev/nvme0n1 --rw=write \
 A fresh NVMe SSD does ~1M IOPS sequential write; preconditioned, ~300k.
 Both numbers are honest — pick one, label it loudly.
 
-### 12.6 Workload matrix
+### 13.6 Workload matrix
 
 Minimum credible matrix:
 
@@ -1383,7 +1582,7 @@ The two **must-publish** points:
 
 Together they pin both ends of the curve. Everything else interpolates.
 
-### 12.7 A representative fio invocation
+### 13.7 A representative fio invocation
 
 ```bash
 fio --name=nvmeof --filename=/dev/nvme1n1 \
@@ -1408,7 +1607,7 @@ Knobs that matter:
 - `--output-format=json+` archives histograms, not just summary stats.
   Never throw away raw data.
 
-### 12.8 Watching the target during a run
+### 13.8 Watching the target during a run
 
 On the **target** machine, while `fio` is running:
 
@@ -1440,7 +1639,7 @@ perf record -F 999 -a -g -- sleep 10
 perf script | stackcollapse-perf.pl | flamegraph.pl > target.svg
 ```
 
-For an `io_uring + AF_XDP` userspace target (the §11 design), substitute:
+For an `io_uring + AF_XDP` userspace target (the §12 design), substitute:
 
 - `ethtool -S eth0 | grep -i xdp` for XDP drop reasons
 - `bpftrace` on `tracepoint:io_uring:io_uring_submit_req` /
@@ -1448,7 +1647,7 @@ For an `io_uring + AF_XDP` userspace target (the §11 design), substitute:
 - `perf stat -e instructions,cycles,cache-misses -p $pid` for per-process
   efficiency
 
-### 12.9 Common pitfalls
+### 13.9 Common pitfalls
 
 - **No `--direct=1`** → measuring page cache, not the device.
 - **Fresh SSD without preconditioning** → measuring the empty-state cliff.
@@ -1469,7 +1668,7 @@ For an `io_uring + AF_XDP` userspace target (the §11 design), substitute:
 - **Forgetting to pin fio** → an unpinned host moves between cores under
   load and adds 5–20 µs of variance.
 
-### 12.10 What a defensible report contains
+### 13.10 What a defensible report contains
 
 If you publish numbers, the writeup should include:
 
@@ -1491,7 +1690,7 @@ If a report is missing items 1–3 and 6, treat the numbers as decorative.
 
 ---
 
-## 13. NVMe-TCP Wire Protocol for READ / WRITE
+## 14. NVMe-TCP Wire Protocol for READ / WRITE
 
 The call trace in the next section is much easier to follow once you can
 picture the bytes on the wire. This section is the **PDU-level reference**
@@ -1502,13 +1701,13 @@ All structs live in
 NVMe-TCP layers framed PDUs on top of a plain TCP byte stream — TCP
 segmentation is invisible at the NVMe layer.
 
-### 13.1 Common PDU header
+### 14.1 Common PDU header
 
 Every PDU starts with the same 8-byte header:
 
 ```c
 struct nvme_tcp_hdr {
-    __u8    type;     /* PDU type — see §13.2 table */
+    __u8    type;     /* PDU type — see §14.2 table */
     __u8    flags;    /* HDGST | DDGST | DATA_LAST | DATA_SUCCESS */
     __u8    hlen;     /* header length (varies by PDU type) */
     __u8    pdo;      /* PDU Data Offset — where payload begins */
@@ -1522,7 +1721,7 @@ boundary, no matter how TCP slices the stream. `pdo` says where the
 padding (per the negotiated alignment), and after the data there may be
 an optional 4-byte digest.
 
-### 13.2 PDU types involved in I/O
+### 14.2 PDU types involved in I/O
 
 | Code | Name (enum)        | Dir | Used for                              |
 |------|--------------------|-----|---------------------------------------|
@@ -1537,7 +1736,7 @@ an optional 4-byte digest.
 The READ path uses `cmd`, `c2h_data`, `rsp`. The WRITE path uses `cmd`
 plus either inline data, or `r2t` + `h2c_data` + `rsp`.
 
-### 13.3 Flag bits (`hdr.flags`)
+### 14.3 Flag bits (`hdr.flags`)
 
 ```c
 enum nvme_tcp_pdu_flags {
@@ -1567,7 +1766,7 @@ drops the command outright (no RspPDU) or falls through to
 still gets its own RspPDU. The trick is also READ-only: a WRITE has no
 `c2h_data` to ride on, so its completion always travels in a RspPDU.
 
-### 13.4 The CapsuleCmd PDU (READ / WRITE)
+### 14.4 The CapsuleCmd PDU (READ / WRITE)
 
 ```c
 struct nvme_tcp_cmd_pdu {
@@ -1600,7 +1799,7 @@ struct nvme_rw_command {
 };
 ```
 
-### 13.5 The SGL descriptor — the routing byte
+### 14.5 The SGL descriptor — the routing byte
 
 For fabrics commands `dptr` is a single SGL descriptor (16 bytes):
 
@@ -1624,7 +1823,7 @@ versus "needs R2T":
 So the target's choice of inline-vs-R2T is not a heuristic; the host
 literally writes one of two byte values into `dptr.sgl.type`.
 
-### 13.6 READ on the wire
+### 14.6 READ on the wire
 
 ```
    Host                                                  Target
@@ -1667,7 +1866,7 @@ struct nvme_tcp_data_pdu {
 A large READ may be split into multiple `c2h_data` PDUs; the last one
 sets `NVME_TCP_F_DATA_LAST`.
 
-### 13.7 WRITE on the wire — inline (small I/O)
+### 14.7 WRITE on the wire — inline (small I/O)
 
 When the total data length fits in the negotiated **inline data size**
 (configfs `param_inline_data_size`, default 16 KiB), the host puts the
@@ -1692,7 +1891,7 @@ data directly into the CapsuleCmd PDU and uses `SGL_FMT_OFFSET`:
 One PDU in, one PDU out. This is the fast path NVMe-TCP was designed
 around.
 
-### 13.8 WRITE on the wire — R2T (large I/O)
+### 14.8 WRITE on the wire — R2T (large I/O)
 
 When the data exceeds the inline limit, the host uses
 `SGL_FMT_ADDRESS`. The target sends back an **R2T** PDU to "ask for"
@@ -1756,7 +1955,7 @@ Three details that matter:
   so the payload lands on the receiver's preferred alignment. The
   receiver uses `hdr.pdo` to skip past them.
 
-### 13.9 The response capsule
+### 14.9 The response capsule
 
 The RspPDU is the smallest of the lot — a header plus the 16-byte CQE:
 
@@ -1779,7 +1978,7 @@ struct nvme_completion {
 back to the in-flight request. `sq_head` doubles as the target's
 credit return — it tells the host how many SQEs may now be reclaimed.
 
-### 13.10 PDU byte layout (CapsuleCmd, inline WRITE, both digests on)
+### 14.10 PDU byte layout (CapsuleCmd, inline WRITE, both digests on)
 
 ```
  byte offset
@@ -1803,7 +2002,7 @@ plen  └───────────────────────�
 HDGST + pad). `hdr.pdo` is what the receiver uses to find the data;
 `hdr.plen` is what it uses to find the *next* PDU.
 
-### 13.11 Connection setup — ICReq / ICResp
+### 14.11 Connection setup — ICReq / ICResp
 
 Before any I/O may flow, exactly one ICReq/ICResp pair is exchanged:
 
@@ -1830,7 +2029,7 @@ struct nvme_tcp_icresp_pdu {
 After this exchange both sides know whether HDGST/DDGST are on, how to
 align payload, and how to chunk large WRITEs.
 
-### 13.12 Wire concept → kernel code
+### 14.12 Wire concept → kernel code
 
 Quick map from "the byte on the wire" to "the function that handles it
 in `nvmet`":
@@ -1844,12 +2043,12 @@ in `nvmet`":
 | `rsp`      | `nvme_tcp_rsp_pdu`  | `nvmet_setup_response_pdu` (send) |
 | `icreq`    | `nvme_tcp_icreq_pdu`| [`nvmet_tcp_handle_icreq`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/tcp.c#L879) |
 
-With this map in mind, §14 below traces the same READ / WRITE
+With this map in mind, §15 below traces the same READ / WRITE
 operations through the kernel, function by function.
 
 ---
 
-## 14. Appendix: NVMe-TCP Call Trace, Host → Target → Host
+## 15. Appendix: NVMe-TCP Call Trace, Host → Target → Host
 
 §4 showed the lifecycle in the abstract. This appendix nails it down with
 the **actual function names and line numbers** in
@@ -1868,7 +2067,7 @@ All four start from the same socket-callback entry. The TCP transport
 runs everything (recv, parse, execute, send) on a single per-queue
 workqueue `nvmet_tcp_wq`, so the whole flow is observable from one CPU.
 
-### 14.1 Entry: socket data → workqueue
+### 15.1 Entry: socket data → workqueue
 
 Inbound bytes arrive through the kernel TCP stack and wake the socket's
 `sk_data_ready` callback, which `nvmet` overrode at `accept()` time:
@@ -1892,7 +2091,7 @@ is the heart of the transport: bounded recv/send loops with a re-queue
 at the end if either side made progress. Same worker drains both
 directions; no separate RX/TX threads.
 
-### 14.2 (A) READ command: PDU → execute
+### 15.2 (A) READ command: PDU → execute
 
 [`nvmet_tcp_try_recv_one`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/tcp.c#L1340)
 is a small state machine over `queue->rcv_state ∈ {PDU, DATA, DDGST}`.
@@ -1935,7 +2134,7 @@ Two things to notice:
 - `submit_bio()` is **asynchronous** — the worker thread continues to
   the next recv on the budget loop while the I/O is still in flight.
 
-### 14.3 (B) WRITE with inline data
+### 15.3 (B) WRITE with inline data
 
 Inline data means: the command capsule and the data both fit inside the
 host's *single* CapsuleCmd PDU, so the data is appended right after the
@@ -1967,7 +2166,7 @@ the payload. (`req->sg` here is allocated by `nvmet_tcp_map_data()`; for
 the bdev backend those same pages are then handed to the block layer
 via `bio_add_page()`.)
 
-### 14.4 (C) WRITE that needs R2T
+### 15.4 (C) WRITE that needs R2T
 
 When inline space isn't enough (`len > port->inline_data_size`), the
 target must *ask* for the data by sending an **R2T** (Ready To Transfer)
@@ -2023,7 +2222,7 @@ For large I/O the host may send multiple `H2C Data` PDUs per command;
 each one re-enters the `try_recv_pdu → handle_h2c_data → try_recv_data`
 mini-loop until `rbytes_done` catches up to `transfer_len`.
 
-### 14.5 (D) Completion path — block-layer back to socket
+### 15.5 (D) Completion path — block-layer back to socket
 
 This path is identical for A/B/C. Trigger: NVMe SSD finishes the I/O,
 the block layer fires the bio's end-io callback:
@@ -2071,7 +2270,7 @@ The key calls:
   sendpage-equivalent), so READ data leaves the box without a copy from
   the bio pages into the socket's send buffer.
 
-### 14.6 Putting it under a debugger
+### 15.6 Putting it under a debugger
 
 Three useful one-liners on a running target:
 
@@ -2092,13 +2291,13 @@ trace-cmd record -e nvmet:nvmet_req_init -e nvmet:nvmet_req_complete -e tcp:*
 For a single-request capture, the cleanest setup is `t/io_uring` (in
 fio's source tree) on the host with `--depth=1`, then a `funcgraph` on
 the target rooted at `nvmet_tcp_io_work` — you get the full chain from
-the §14.1 entry down to `submit_bio` in one trace.
+the §15.1 entry down to `submit_bio` in one trace.
 
 ---
 
-## 15. The RDMA Transport: Design and Implementation
+## 16. The RDMA Transport: Design and Implementation
 
-§13 and §14 dissected NVMe-TCP from the wire up. The RDMA transport
+§14 and §15 dissected NVMe-TCP from the wire up. The RDMA transport
 ([`rdma.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/rdma.c),
 ~2130 lines) solves the same problem — move command, data, and completion
 between host and target — but hands the **data movement to the NIC's RDMA
@@ -2116,12 +2315,12 @@ doorbells, and the ConnectX-5 datapath — see the companion post
 > read against linux-next (commit `c425609d6ac4`, Jun 2026). Line numbers
 > are from that tree; function names are the stable anchors.
 
-### 15.1 The one big idea: one-sided transfers
+### 16.1 The one big idea: one-sided transfers
 
 In NVMe-TCP, a large WRITE is a conversation: the host sends the command,
 the target replies **R2T** ("send me the data now"), the host streams
 **H2CData** PDUs, and the target copies them out of the socket into
-`req->sg` (§13.8, §14.4). Three PDU types, a round-trip, a copy.
+`req->sg` (§14.8, §15.4). Three PDU types, a round-trip, a copy.
 
 RDMA collapses all of that. The host's command capsule carries a **keyed
 SGL** — a `{remote address, remote key, length}` triple naming a buffer in
@@ -2166,10 +2365,10 @@ one-sided RDMA WRITE instead of streaming C2HData PDUs:
 This is why RDMA advertises `NVMF_KEYED_SGLS` in its ops flags
 (`rdma.c:2046`) — the keyed SGL *is* the transport's defining capability.
 
-### 15.2 The keyed SGL: a remote-memory handle
+### 16.2 The keyed SGL: a remote-memory handle
 
 The capsule's data pointer is a `nvme_keyed_sgl_desc`, not TCP's plain
-offset SGL (§13.5):
+offset SGL (§14.5):
 
 ```c
 struct nvme_keyed_sgl_desc {
@@ -2196,9 +2395,9 @@ case NVME_KEY_SGL_FMT_DATA_DESC:    /* keyed — fetch it over RDMA */
 target-side scatterlists (`nvmet_req_alloc_sgls`), then builds an
 `rdma_rw_ctx` describing the READ-or-WRITE the HCA must perform. The
 `INVALIDATE` subtype also records `rsp->invalidate_rkey`, so the completion
-SEND can remotely invalidate the host's memory region for free (§15.9).
+SEND can remotely invalidate the host's memory region for free (§16.9).
 
-### 15.3 The object model
+### 16.3 The object model
 
 RDMA's objects map onto the core graph from §3, with the transport
 plumbing bolted on. Read the diagram top-down — listener, then per-queue
@@ -2234,10 +2433,10 @@ QP, then the two per-command structures:
   protection domain (`ib_pd`) + an optional SRQ pool; one per HCA, shared
   across queues.
 
-### 15.4 The completion model: typed CQEs, not a recv loop
+### 16.4 The completion model: typed CQEs, not a recv loop
 
 TCP runs one `nvmet_tcp_io_work` that does recv → parse → execute → send on
-a workqueue (§14.1). RDMA has **no recv loop**: the HCA completes each work
+a workqueue (§15.1). RDMA has **no recv loop**: the HCA completes each work
 request asynchronously, and every WR carries an `ib_cqe` whose `.done`
 points at the handler for *that* kind of completion. One CQ per queue, run
 in `IB_POLL_WORKQUEUE` context (`rdma.c:1273`):
@@ -2252,7 +2451,7 @@ in `IB_POLL_WORKQUEUE` context (`rdma.c:1273`):
 The CQ is sized `recv_queue_size + 2 * send_queue_size + 1` (`rdma.c:1271`)
 — every command may need a RECV, an RDMA data WR, and a SEND.
 
-### 15.5 Connection setup: rdma_cm, not accept()
+### 16.5 Connection setup: rdma_cm, not accept()
 
 A port opens by binding a listening `rdma_cm_id` (`nvmet_rdma_add_port`);
 the RDMA connection manager then drives a callback state machine
@@ -2281,10 +2480,10 @@ each one-sided transfer as reliable without its own retransmit logic.
 Receive buffers are posted *before* the accept, so the HCA can land the
 host's first capsule the instant the link goes LIVE.
 
-### 15.6 NVMe-RDMA wire protocol for READ / WRITE
+### 16.6 NVMe-RDMA wire protocol for READ / WRITE
 
-§13 gave the byte-level wire reference for NVMe-TCP. RDMA's "wire" is not
-PDUs on a byte stream but **RDMA verbs on a reliable QP** (§15.5). Three
+§14 gave the byte-level wire reference for NVMe-TCP. RDMA's "wire" is not
+PDUs on a byte stream but **RDMA verbs on a reliable QP** (§16.5). Three
 operations carry everything:
 
 | Verb | Direction | Carries |
@@ -2296,21 +2495,21 @@ operations carry everything:
 
 There is no R2T/H2CData handshake and no data PDU: the target moves the
 payload itself with one-sided RDMA, named by the **keyed SGL** in the
-command (§15.2). Compare §13.2's seven PDU types — RDMA needs none of them.
+command (§16.2). Compare §14.2's seven PDU types — RDMA needs none of them.
 
 **The command capsule.** A `SEND` delivers the 64-byte NVMe SQE (the same
-`nvme_rw_command` as §13.4) into a receive buffer the target preposted
+`nvme_rw_command` as §14.4) into a receive buffer the target preposted
 (`nvmet_rdma_cmd`). Its data pointer is one SGL descriptor whose `type`
-picks how data moves — the routing byte of §13.5, plus a *keyed* form:
+picks how data moves — the routing byte of §14.5, plus a *keyed* form:
 
 | SGL `type` | Meaning on NVMe-RDMA |
 |------------|----------------------|
 | in-capsule (`DATA_DESC` + `OFFSET`) | small WRITE data rides in the SEND, after the SQE (inline) |
 | keyed (`KEY_SGL_FMT_DATA_DESC` + `ADDRESS`) | `{addr, rkey, length}` — target RDMAs to/from host memory |
-| keyed + `INVALIDATE` | as above, and the response SEND invalidates the host's rkey (§15.9) |
+| keyed + `INVALIDATE` | as above, and the response SEND invalidates the host's rkey (§16.9) |
 
 `nvmet_rdma_map_sgl()` decodes this: it either points the request at the
-inline data or builds an `rdma_rw_ctx` for the transfer (§15.2).
+inline data or builds an `rdma_rw_ctx` for the transfer (§16.2).
 
 **READ on the wire.** The target pushes the data into host memory with an
 RDMA `WRITE`, then signals completion with a `SEND`:
@@ -2344,7 +2543,7 @@ negotiated in-capsule size, the host appends it to the `SEND` (SGL
 ```
 
 **WRITE on the wire — keyed (large I/O).** Here RDMA replaces TCP's
-R2T/H2CData round-trip (§13.8) with one **one-sided RDMA READ** — the
+R2T/H2CData round-trip (§14.8) with one **one-sided RDMA READ** — the
 target pulls the data out of host memory itself:
 
 ```
@@ -2358,22 +2557,22 @@ target pulls the data out of host memory itself:
     │◀── SEND  Response (CQE) ────────────────────────│ nvmet_rdma_queue_response
 ```
 
-The host CPU is idle during the RDMA READ — the contrast with §13.8, where
+The host CPU is idle during the RDMA READ — the contrast with §14.8, where
 the host must stream `H2CData` PDUs back.
 
 **The response capsule.** The 16-byte NVMe CQE (the same `nvme_completion`
-as §13.9) travels in a `SEND`. If the command's SGL was tagged
+as §14.9) travels in a `SEND`. If the command's SGL was tagged
 `INVALIDATE`, the target sends it as `IB_WR_SEND_WITH_INV` carrying the
 host's rkey, so the host's memory region is invalidated as a side effect
-of the completion (§15.9).
+of the completion (§16.9).
 
-**Connection setup.** There is no ICReq/ICResp (§13.11). The queue pair is
-established through `rdma_cm` (§15.5); the NVMe parameters (queue sizes,
+**Connection setup.** There is no ICReq/ICResp (§14.11). The queue pair is
+established through `rdma_cm` (§16.5); the NVMe parameters (queue sizes,
 `cntlid`, host/controller identifiers) ride in the **RDMA-CM private data**
 (`nvme_rdma_cm_req` / `nvme_rdma_cm_rep`) exchanged in the connect/accept
 handshake.
 
-**Wire concept → kernel code** (the §13.12 analog):
+**Wire concept → kernel code** (the §14.12 analog):
 
 | On the wire | Target-side function |
 |-------------|----------------------|
@@ -2383,9 +2582,9 @@ handshake.
 | RDMA `WRITE` (push READ data) | `rdma_rw_ctx_wrs(&rsp->rw, …, &send_wr)` |
 | outbound `SEND` (CQE) | `nvmet_rdma_queue_response` (`IB_WR_SEND[_WITH_INV]`) |
 
-§15.7 traces these same operations through the code, function by function.
+§16.7 traces these same operations through the code, function by function.
 
-### 15.7 A command, top to bottom
+### 16.7 A command, top to bottom
 
 A **WRITE** (the interesting case — it needs an RDMA READ) and a **READ**,
 function by function:
@@ -2429,7 +2628,7 @@ backend completes (block layer)
                                    (free sgls, return credits, free rsp)
 ```
 
-The pivots mirror §14's TCP trace, but the data step is a hardware DMA, not
+The pivots mirror §15's TCP trace, but the data step is a hardware DMA, not
 a `sock_recvmsg`/`sock_sendmsg`:
 
 - **WRITE**: the data arrives via `rdma_rw_ctx_post` of the READ;
@@ -2440,7 +2639,7 @@ a `sock_recvmsg`/`sock_sendmsg`:
   `&send_wr` (`rdma.c:724`), so payload and completion ride out
   back-to-back.
 
-### 15.8 Why `rdma_rw_ctx`: no hand-rolled memory registration
+### 16.8 Why `rdma_rw_ctx`: no hand-rolled memory registration
 
 `nvmet` never builds RDMA READ/WRITE work requests by hand. It drives the
 kernel's generic **RDMA-RW API**
@@ -2460,7 +2659,7 @@ local MR to read; many RoCE/IB HCAs scatter directly. `nvmet` stays
 oblivious; `n_rdma` simply counts however many WRs the helper produced, and
 that count feeds the `sq_wr_avail` credit accounting.
 
-### 15.9 The details that matter
+### 16.9 The details that matter
 
 - **Inline data.** Small WRITEs skip RDMA entirely: if the host marks the
   SGL `NVME_SGL_FMT_OFFSET`, the data rides inside the recv buffer, exactly
@@ -2483,9 +2682,9 @@ that count feeds the `sq_wr_avail` credit accounting.
   (`nvmet_rdma_srq`), cutting per-queue buffer memory on targets fielding
   thousands of connections.
 
-### 15.10 TCP vs RDMA at a glance
+### 16.10 TCP vs RDMA at a glance
 
-| Aspect | NVMe-TCP (§13–14) | NVMe-RDMA (§15) |
+| Aspect | NVMe-TCP (§14–15) | NVMe-RDMA (§16) |
 |--------|-------------------|------------------|
 | Framing | PDUs with `plen`, parsed in SW | none — HCA delivers whole capsules |
 | Large WRITE | R2T + H2CData round-trip | one-sided RDMA READ |
@@ -2503,7 +2702,7 @@ resources — QPs, CQs, MRs — that scale with connection count. SRQ and the
 
 ---
 
-## 16. Mental Model in One Paragraph
+## 17. Mental Model in One Paragraph
 
 `nvmet` is a thin, opcode-driven dispatcher with two pluggable edges. On
 the **outer edge**, a transport vtable (`tcp`, `rdma`, `fc`, `loop`,
