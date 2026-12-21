@@ -729,7 +729,8 @@ NQN) are in §2.
                                              ▲  the target proves it
  ctrl secret ──transform──► Kc ──────────────┘  (bidirectional only)
 
- Ks, C1, C2 ──► TLS PSK = HMAC(Ks, C1 ‖ C2)    (--concat only, §9.10)
+ Ks, C1, C2 ──► generated PSK = HMAC(Ks, C1 ‖ C2) ──► … ──► TLS PSK
+                                       (--concat only, §9.2.3, §9.10)
 ```
 
 #### Protocol and crypto
@@ -955,6 +956,56 @@ Both sides write `g^xy mod p` as a fixed-length buffer the size of `p`,
 padded with leading zeros, before hashing it. So both hash exactly the
 same bytes, and Ks matches.
 
+#### 9.2.3 From g^xy to TLS PSK
+
+`g^xy mod p` is **not** the TLS PSK. It goes through four steps. Step 1
+runs in every exchange that uses a DH group. Steps 2–4 run only with
+`--concat` (§9.10): in `nvme_auth_secure_concat()` on the host and in
+`nvmet_auth_insert_psk()` on the target. Both call the same
+`common/auth.c` functions.
+
+```
+ g^xy mod p                     size of p: 256–1024 bytes
+   │ 1. H(g^xy mod p)           nvme_auth_gen_session_key()
+   ▼
+ Ks                             32, 48 or 64 bytes
+   │ 2. HMAC(Ks, C1 ‖ C2)       nvme_auth_generate_psk()
+   ▼
+ generated PSK                  same size as Ks
+   │ 3. Base64(HMAC(PSK, hostnqn ‖ " " ‖ subnqn ‖ " NVMe-over-Fabrics"))
+   │                            nvme_auth_generate_digest()
+   ├──► PSK digest ──► PSK name "NVMe1G<hh> <hostnqn> <subnqn> <digest>" (§10.6)
+   │
+   │ 4. HKDF: label "nvme-tls-psk", context "<hh> <digest>"
+   │                            nvme_auth_derive_tls_psk()
+   ▼
+ TLS PSK                        32 or 48 bytes ──► keyring (§10.7), 1-hour timeout
+   │
+   ▼
+ tlshd: TLS 1.3 feeds it into its own key schedule
+```
+
+HKDF (RFC 5869) is a standard way to turn one key into another, built
+from HMAC. Only the PSK digest goes on the wire, inside the PSK name.
+`g^xy`, Ks and the generated PSK are freed after use. Only the TLS PSK
+is kept.
+
+Why so many steps? My reading of the spec text quoted in the code:
+
+- **C1 and C2** make a new PSK for every exchange. That is why the host
+  sends C2 with `--concat`, although such an exchange is always one-way.
+- **The PSK digest** ties the key to this host and subsystem, and gives
+  it a unique name.
+- **HKDF** is the same step the spec uses for PSKs made by the admin
+  (nvme-cli does it in user space). After it, both kinds are just `psk`
+  keys in the keyring.
+
+**SHA-512 does not work with `--concat`.** `nvme_auth_generate_digest()`
+accepts only SHA-256 and SHA-384. The hash is the target's
+`dhchap_hash` (default `hmac(sha256)`). If it is `hmac(sha512)`, the
+host fails the connect. The target only logs a warning and still thinks
+the authentication succeeded.
+
 ### 9.3 Setting it up
 
 Target side (configfs):
@@ -1140,7 +1191,7 @@ or cannot do is my own reading.
    offline, as often as they like.       never leave the two ends.
 
  Session key: none                     Session key: Ks, new every time
- TLS PSK (§9.10): not possible          TLS PSK = HMAC(Ks, C1 ‖ C2)
+ TLS PSK (§9.10): not possible          TLS PSK made from Ks (§9.2.3)
 ```
 
 `Kh` is the transformed host key from §9.5. `Ca` is the *augmented
