@@ -702,12 +702,103 @@ state lives in `nvmet_port->ana_state[grpid]`.
 Authentication is optional (`CONFIG_NVME_TARGET_AUTH`). The protocol is
 **DH-HMAC-CHAP**. The host proves that it knows a shared secret, but the
 secret itself never goes on the wire. An optional Diffie-Hellman (DH)
-step also gives both sides a fresh session key (§9.5).
+step also gives both sides a fresh session key (§9.6).
 
 Only the **admin queue** is authenticated. That is enough, because no
-I/O can run until the admin queue has enabled the controller (§9.8).
+I/O can run until the admin queue has enabled the controller (§9.9).
 
-### 9.1 Who does what
+### 9.1 Terms
+
+Section 9 uses many short names. They are all listed here, so later
+parts can stay short. General NVMe terms (host, subsystem, controller,
+NQN) are in §2.
+
+#### How the terms fit together
+
+```
+ host secret ──transform──► Kh ──────────────┐
+                                             ▼
+ C1 (random, from target) ──► Ca1 ──► R1 = HMAC(Kh, Ca1 ‖ S1 ‖ TID ‖ …)
+                               ▲      the host proves it knows the secret
+                               │
+ DH (optional):                │      Ca = HMAC(Ks, C) with a DH group,
+   host x, g^x                 │      Ca = C itself with group null
+   target y, g^y ──► Ks ───────┤
+                               │
+ C2 (random, from host) ───► Ca2 ──► R2 = HMAC(Kc, Ca2 ‖ S2 ‖ TID ‖ …)
+                                             ▲  the target proves it
+ ctrl secret ──transform──► Kc ──────────────┘  (bidirectional only)
+
+ Ks, C1, C2 ──► TLS PSK = HMAC(Ks, C1 ‖ C2)    (--concat only, §9.10)
+```
+
+#### Protocol and crypto
+
+| Term | Meaning |
+|------|---------|
+| **DH-HMAC-CHAP** | NVMe's in-band authentication protocol: CHAP, using HMAC, plus an optional DH step |
+| **CHAP** | Challenge-Handshake Authentication Protocol. One side sends random bytes (the challenge). The other answers with a value that only the holder of the secret can compute. The secret itself never goes on the wire. |
+| **HMAC** | Hash-based Message Authentication Code, written `HMAC(key, data)`. Without the key, nobody can compute it. |
+| **Hash**, `H()` | SHA-256, SHA-384 or SHA-512, chosen by `dhchap_hash`. Used inside HMAC and to make Ks. |
+| **DH** (Diffie-Hellman) | Each side sends one public value. Both then compute the same secret number. Someone who sees only the public values cannot. |
+| **DH group** | Which DH numbers to use: a prime `p` and a generator `g`. `null` means no DH step. |
+| **FFDHE** | Finite Field Diffie-Hellman Ephemeral: the five RFC 7919 groups `ffdhe2048` … `ffdhe8192` (§9.6) |
+
+#### Keys and secrets
+
+| Term | Meaning | Where it comes from |
+|------|---------|---------------------|
+| **Host secret** | The secret the host proves it knows | `dhchap_key` (target), `--dhchap-secret` (host) |
+| **Controller secret** | Optional second secret. The target proves it knows this one. | `dhchap_ctrl_key`, `--dhchap-ctrl-secret` |
+| **DHHC-1** | The text format of a secret: `DHHC-1:<t>:<base64>:` (§9.3) | `nvme gen-dhchap-key` |
+| **Transformed key**: Kh, Kc | The secret put through an HMAC together with an NQN (host NQN for Kh, subsystem NQN for Kc). Skipped when `<t>` is `00`. | `nvme_auth_transform_key()` |
+| **Private key**: x, y | A random number that never leaves its side. `x` is the host's, `y` the target's. | DH step (§9.6) |
+| **Public value**: g^x, g^y | `g^x mod p` and `g^y mod p`, sent on the wire | CHALLENGE, REPLY |
+| **Session key**: Ks | `H(g^xy mod p)`. Both ends compute it; nobody else can. Exists only with a DH group. | `nvme_auth_gen_session_key()` |
+| **TLS PSK** | Pre-shared key for TLS 1.3. With `--concat`, it is made from Ks. | §9.10, §10 |
+
+#### Values inside the messages
+
+| Term | Meaning | Made by |
+|------|---------|---------|
+| **C1** | Challenge to the host: random bytes, one hash long | Target, in CHALLENGE |
+| **C2** | Challenge to the target | Host, in REPLY, when bidirectional or `--concat` |
+| **CVALID** | Flag in REPLY: "C2 is present" | Host |
+| **Ca** | *Augmented challenge*, `HMAC(Ks, C)`. Used instead of C when a DH group is set. | Both |
+| **R1** | The host's response. It proves the host knows the host secret. | Host, in REPLY |
+| **R2** | The target's response. It proves the target knows the controller secret. | Target, in SUCCESS1 |
+| **S1** | Sequence number, mixed into R1 | Target, in CHALLENGE |
+| **S2** | Sequence number, mixed into R2. `0` means "C2 is only for the TLS PSK; the target does not prove itself" (`--concat`). | Host, in REPLY |
+| **TID** | Transaction ID. Every message of one exchange carries it. A message with the wrong TID is rejected. | Host, new for each exchange |
+| **SC_C** | Secure channel field: `NOSC` (none), `NEWTLSPSK` or `REPLACETLSPSK` (§9.10). It is also mixed into R1. | Host, in NEGOTIATE |
+
+#### Messages and commands
+
+| Term | Direction | Meaning |
+|------|-----------|---------|
+| **AUTHREQ** | target → host | Bits in the Connect reply that say "authenticate now". nvmet sets only `ATR` (authentication required), and only on the admin queue. |
+| **AuthSend** / **AuthRecv** | host → target | The fabrics commands Authentication Send / Receive. The target cannot push a message, so the host sends its own with AuthSend and fetches the target's with AuthRecv. |
+| **NEGOTIATE** | host → target | The hashes and DH groups the host supports, plus SC_C |
+| **CHALLENGE** | target → host | Chosen hash and DH group, S1, C1, g^y |
+| **REPLY** | host → target | R1, g^x, and C2 with S2 when needed |
+| **SUCCESS1** | target → host | "R1 is right". Carries R2 when the host asked for it. |
+| **SUCCESS2** | host → target | "R2 is right" (bidirectional only) |
+| **FAILURE1** / **FAILURE2** | target → host / host → target | "Authentication failed", with a reason code |
+
+#### Modes and other words
+
+| Term | Meaning |
+|------|---------|
+| **One-way** | Only the host proves itself. Only `dhchap_key` is set. |
+| **Bidirectional** | Both sides prove themselves. `dhchap_ctrl_key` is set too. |
+| **Secure channel concatenation** | `nvme connect --concat`: turn the auth result into a TLS PSK, then reconnect over TLS (§9.10) |
+| **Admin queue / I/O queue** | Queue ID (qid) 0 carries admin commands; qid 1 and up carry I/O. nvmet authenticates only the admin queue (§9.9). |
+| **Property Set** | Fabrics command that writes a controller register. Fabrics has no PCI BAR, so registers are reached this way. |
+| **CC.EN / CSTS.RDY** | Controller registers. The host sets `CC.EN = 1` to enable the controller; the target answers with `CSTS.RDY = 1`. No I/O runs before that (§9.9). |
+| **KATO** | Keep Alive Timeout, chosen by the host at Connect. nvmet also uses it as the timeout for an unfinished exchange (§9.8). |
+| **Re-authentication** | A new NEGOTIATE on a live queue. This is how changed keys take effect (§9.8). |
+
+### 9.2 Who does what
 
 | File | Role |
 |------|------|
@@ -730,7 +821,7 @@ I/O can run until the admin queue has enabled the controller (§9.8).
 The host and the target run the same crypto code from `common/`. Only
 the message handling is different on each side.
 
-### 9.2 Setting it up
+### 9.3 Setting it up
 
 Target side (configfs):
 
@@ -759,7 +850,7 @@ nvme connect -t tcp -a 10.0.0.1 -s 4420 -n $SUBNQN --hostnqn=$HOSTNQN \
 | `dhchap_key` | Host secret. The host must prove it knows this. Setting it turns auth on. | empty (no auth) |
 | `dhchap_ctrl_key` | Controller secret. If set, the target must prove itself too (**bidirectional**). | empty |
 | `dhchap_hash` | HMAC hash: `hmac(sha256)`, `hmac(sha384)` or `hmac(sha512)` | `hmac(sha256)` |
-| `dhchap_dhgroup` | DH group: `null`, `ffdhe2048` … `ffdhe8192` (§9.5) | `null` (no DH) |
+| `dhchap_dhgroup` | DH group: `null`, `ffdhe2048` … `ffdhe8192` (§9.6) | `null` (no DH) |
 
 A secret looks like `DHHC-1:<t>:<base64>:`. `nvme gen-dhchap-key`
 creates one.
@@ -781,7 +872,7 @@ Auth does not always run. `nvmet_setup_auth()` skips it in these cases:
 | I/O queue (`qid > 0`) | No | Only the admin queue is checked |
 | All other cases | **Yes** | |
 
-### 9.3 The exchange, step by step
+### 9.4 The exchange, step by step
 
 NVMe is strictly command/response, so the target cannot push a message
 to the host. The host sends `AuthSend` to deliver its own message, and
@@ -847,7 +938,7 @@ stubs gives:
 
 A Linux host offers every group, so plain DH-HMAC-CHAP works. The
 `--concat` row is why you must set `dhchap_dhgroup` on the target for
-§9.9. A host that offers only some groups can be given one it never
+§9.10. A host that offers only some groups can be given one it never
 asked for. The code has been like this since DH-HMAC-CHAP support was
 added in 2022.
 
@@ -857,7 +948,7 @@ builds its DH key once, at connect time, for the configured group
 group, so this never mattered. A full fix must also rebuild the DH key
 when the fallback picks a different group.
 
-### 9.4 What goes into the HMAC
+### 9.5 What goes into the HMAC
 
 R1 and R2 are plain HMACs. This table shows what goes into them.
 
@@ -875,12 +966,12 @@ Three things follow from this table:
 - Both NQNs are inside the HMAC, so R1 only works for this host and this
   subsystem.
 - With DH group `null` there is no Ks. Auth still works, but there is no
-  session key, so there is no TLS PSK either (§9.9).
+  session key, so there is no TLS PSK either (§9.10).
 
 The target compares R1 with `crypto_memneq()`, a constant-time compare,
 so timing does not leak how many bytes matched.
 
-### 9.5 DH groups (FFDHE): why and which one
+### 9.6 DH groups (FFDHE): why and which one
 
 `dhchap_dhgroup` turns the DH step on or off. `null` means no DH. The
 other five values are **FFDHE** groups: *Finite Field Diffie-Hellman
@@ -915,10 +1006,10 @@ or cannot do is my own reading.
    offline, as often as they like.       never leave the two ends.
 
  Session key: none                     Session key: Ks, new every time
- TLS PSK (§9.9): not possible          TLS PSK = HMAC(Ks, C1 ‖ C2)
+ TLS PSK (§9.10): not possible          TLS PSK = HMAC(Ks, C1 ‖ C2)
 ```
 
-`Kh` is the transformed host key from §9.4. `Ca` is the *augmented
+`Kh` is the transformed host key from §9.5. `Ca` is the *augmented
 challenge* (`nvme_auth_augmented_challenge()`).
 
 | | `null` | ffdhe group |
@@ -926,7 +1017,7 @@ challenge* (`nvme_auth_augmented_challenge()`).
 | Host proves it knows the secret | Yes | Yes |
 | A recording lets an attacker test guesses of the secret offline | Yes | No |
 | Fresh session key Ks | No | Yes |
-| Secure channel concatenation (§9.9) | Refused | Allowed |
+| Secure channel concatenation (§9.10) | Refused | Allowed |
 | CPU cost | Almost none | 1–2 big exponentiations per side (see below) |
 
 Three things to keep in mind:
@@ -937,7 +1028,7 @@ Three things to keep in mind:
 - **DH alone proves nothing.** An attacker in the middle could run DH
   with each side. It still cannot compute R1 without the secret. The
   HMAC proves identity. DH only keeps Ks private.
-- **The session key is the main payoff.** Ks is what §9.9 turns into a
+- **The session key is the main payoff.** Ks is what §9.10 turns into a
   TLS PSK. That is why `--concat` requires a group other than `null`.
 
 #### The five groups
@@ -987,7 +1078,7 @@ and lets the kernel crypto layer do the work:
 
 The name table is `dhgroup_map[]` in `common/auth.c`. The host has no
 group setting. It offers every group and uses the one in CHALLENGE.
-§9.3 shows that the target, in practice, always sends its configured
+§9.4 shows that the target, in practice, always sends its configured
 group.
 
 #### Who makes which key, and when
@@ -1016,7 +1107,7 @@ and `nvme_auth_gen_session_key()` in `common/auth.c`.
 
 #### Which group to pick
 
-nvmet authenticates only the admin queue (§9.8). So the DH cost is paid
+nvmet authenticates only the admin queue (§9.9). So the DH cost is paid
 once per connect and once per re-authentication, not once per I/O queue.
 
 | Group | Host / target time per authentication (machine above) | Note |
@@ -1031,7 +1122,7 @@ The "good default" and "noticeable" notes are my advice, not rules from
 the code or the spec. The cost matters most after a target restart, when
 every host connects again at the same time.
 
-### 9.6 The state machine
+### 9.7 The state machine
 
 Each queue keeps its place in `sq->dhchap_step`:
 
@@ -1050,7 +1141,7 @@ host fetched the target's message with `AuthRecv`.
 A message that does not fit the current step also ends in a fatal
 error. The host then has to connect again.
 
-### 9.7 Timeouts and re-authentication
+### 9.8 Timeouts and re-authentication
 
 | Event | What the target does | Code |
 |-------|----------------------|------|
@@ -1062,7 +1153,7 @@ Re-authentication is how a key change takes effect. Write the new key
 in configfs; the next re-authentication from the host uses it. Until
 then, the old key stays in use.
 
-### 9.8 The gate: how an unauthenticated host is stopped
+### 9.9 The gate: how an unauthenticated host is stopped
 
 | Command before auth is done | Result |
 |-----------------------------|--------|
@@ -1082,7 +1173,7 @@ This is also why I/O queues need no auth of their own.
 authenticate I/O queues"). An I/O queue still cannot do any I/O until
 the admin queue has enabled the controller.
 
-### 9.9 Bonus: TLS from the auth exchange
+### 9.10 Bonus: TLS from the auth exchange
 
 On NVMe/TCP, a successful DH-HMAC-CHAP can also produce a **TLS PSK**.
 The host then reconnects over TLS 1.3 with that key. No certificates
@@ -1216,7 +1307,7 @@ nvme connect -t tcp -a 10.0.0.1 -s 4420 -n $SUBNQN --hostnqn=$HOSTNQN --tls
 | `addr_tsas` | `none` | Plain TCP. The default. |
 | `addr_tsas` | `tls1.3` | TLS on. Needs `CONFIG_NVME_TARGET_TCP_TLS` and the `.nvme` keyring. |
 | `addr_treq` | `required` | TLS only. The default once `addr_tsas` is `tls1.3`. |
-| `addr_treq` | `not required` | Plain TCP is accepted too (needed for §9.9). The kernel logs a warning. |
+| `addr_treq` | `not required` | Plain TCP is accepted too (needed for §9.10). The kernel logs a warning. |
 | `addr_treq` | `not specified` | Refused while TLS is on |
 
 The discovery log page carries `treq` and `tsas` for every port, so
@@ -1279,7 +1370,7 @@ NVMe<v><R|G><hh> <hostnqn> <subnqn> [<digest>]
 | Part | Meaning |
 |------|---------|
 | `<v>` | Identity version. `0` = NVMe/TCP 1.0c. `1` = NVMe/TCP 2.0, which adds `<digest>` at the end. |
-| `R` / `G` | **R**etained: made by the admin (`nvme gen-tls-key`). **G**enerated: made by DH-HMAC-CHAP (§9.9). |
+| `R` / `G` | **R**etained: made by the admin (`nvme gen-tls-key`). **G**enerated: made by DH-HMAC-CHAP (§9.10). |
 | `<hh>` | Hash: `01` = SHA-256, `02` = SHA-384 |
 | `<hostnqn> <subnqn>` | The host and subsystem pair this key is for |
 
@@ -1311,7 +1402,7 @@ PSKs are made by the kernel itself:
 ```
           user space                                    kernel
  ──────────────────────────────────    ─────────────────────────────────────
- nvme gen-tls-key / check-tls-key        DH-HMAC-CHAP with --concat (§9.9)
+ nvme gen-tls-key / check-tls-key        DH-HMAC-CHAP with --concat (§9.10)
    --insert: add a retained PSK ───┐  ┌── adds a generated PSK
                                    ▼  ▼
                           ┌──────────────────────┐
@@ -1366,7 +1457,7 @@ in the code. Which need each one meets is my own reading.
 | Which keyring | `.nvme` by default. The `keyring=` connect option picks another one. | Always `.nvme`, looked up when the port is created |
 | `.nvme` lookup fails | — | TLS is switched off for the port: "NVMe keyring not available, disabling TLS" |
 | Who chooses the PSK | The host (§10.6) | Nobody. `tlshd` uses the name the host sent. |
-| Generated PSKs (§9.9) | Revoked when replaced, and on reset or error recovery | Never revoked by nvmet. Each one stays until its 1-hour timeout. |
+| Generated PSKs (§9.10) | Revoked when replaced, and on reset or error recovery | Never revoked by nvmet. Each one stays until its 1-hour timeout. |
 
 The last row comes from the code: nothing under `drivers/nvme/target/`
 calls `key_revoke()`. Every new PSK has a new digest, so it gets a new
@@ -1380,7 +1471,7 @@ ones are unused and go away when they expire.
 |-------|-------------|------------|-----|
 | TLS (with or without `dhchap_key`) | TLS; the target does not ask for DH-HMAC-CHAP | TLS | Retained |
 | DH-HMAC-CHAP only (§9) | DH-HMAC-CHAP, not encrypted | Plain TCP | — |
-| Secure concatenation (§9.9) | DH-HMAC-CHAP on plain TCP, then reconnect with TLS | TLS | Generated |
+| Secure concatenation (§9.10) | DH-HMAC-CHAP on plain TCP, then reconnect with TLS | TLS | Generated |
 
 ### 10.9 Checking and debugging
 
