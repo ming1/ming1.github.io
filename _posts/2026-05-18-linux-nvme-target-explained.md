@@ -821,6 +821,87 @@ NQN) are in §2.
 The host and the target run the same crypto code from `common/`. Only
 the message handling is different on each side.
 
+#### Is the AUTH traffic encrypted?
+
+No. DH-HMAC-CHAP encrypts nothing. The secrets and Ks are only used as
+**HMAC keys**, to prove "I know the secret". The AUTH messages travel in
+clear text, and so does all I/O after them, unless TLS is on (§10). The
+terms are in §9.1; the full exchange is in §9.4.
+
+There is no cipher anywhere in the auth code. `common/auth.c`,
+`host/auth.c`, `target/auth.c` and `target/fabrics-cmd-auth.c` only
+hash, compute HMACs and do DH math.
+
+```
+ host secret ──► Kh ──► HMAC key for R1        proof, not encryption
+ ctrl secret ──► Kc ──► HMAC key for R2        proof, not encryption
+ DH          ──► Ks ──► HMAC key for Ca        mixed into the proof
+                    └─► TLS PSK (--concat)     TLS derives its traffic
+                                               keys from the PSK (§9.10)
+```
+
+What someone on the wire can see:
+
+| Message | Sent in clear text |
+|---------|--------------------|
+| Connect (before AUTH) | Host NQN, subsystem NQN, host ID |
+| NEGOTIATE | Supported hashes and DH groups, SC_C |
+| CHALLENGE | Chosen hash and DH group, S1, C1, and g^y with a DH group |
+| REPLY | R1, S2, g^x with a DH group, and C2 when CVALID is set |
+| SUCCESS1 | R2 (bidirectional only) |
+| SUCCESS2, FAILURE1, FAILURE2 | Nothing secret. Failures carry a reason code. |
+
+Every AUTH message also carries the TID. Never on the wire: the
+secrets, Kh, Kc, the private keys x and y, Ks, and the TLS PSK.
+
+This is how CHAP is meant to work. The values that depend on the secret
+(R1, R2) are one-way HMAC results. The rest is random (C1, C2), public
+(g^x, g^y) or plain protocol fields (IDs, S1, S2, TID, SC_C). None of
+them gives away the secret. A new C1 each time stops replay (§9.5).
+
+AUTH messages are encrypted only when they run inside a TLS connection:
+
+| Setup | AUTH messages | Traffic after AUTH |
+|-------|---------------|--------------------|
+| DH-HMAC-CHAP only (TCP, RDMA or FC) | Clear | Clear |
+| `--concat`, SC_C = `NEWTLSPSK` | Clear, on a plain TCP admin queue | TLS |
+| `--concat`, SC_C = `REPLACETLSPSK` | Inside TLS | TLS |
+| Queue already on TLS (retained PSK, or after the `--concat` reconnect) | None at connect. A later re-authentication runs inside TLS. | TLS |
+
+- **`NEWTLSPSK` is not one-time.** The host sends it whenever it holds
+  no generated PSK. It revokes that PSK on every reset and error
+  recovery, so the clear-text exchange repeats after each reconnect.
+- **The plain queue does no I/O.** With `--concat` the host does not
+  enable the controller on the plain admin queue. It tears the queue
+  down, connects again over TLS, and only then creates the I/O queues.
+  So only Connect and AUTH ever cross in clear.
+- **The rules in the code.** `nvmet_auth_negotiate()` refuses
+  `NEWTLSPSK` on a TLS queue and `REPLACETLSPSK` on a queue without TLS.
+  On a TLS queue `nvmet_has_auth()` is false, so the Connect reply does
+  not ask for AUTH.
+- **Off the wire.** With dynamic debug on, the host prints Ks and the
+  generated PSK to the kernel log (`dev_dbg` in `host/auth.c`).
+
+What this means (my reading, not stated in the code):
+
+- **It proves who connected, not what they send.** DH-HMAC-CHAP checks
+  the host at connect time and at each re-authentication (§9.8).
+  Nothing ties the commands in between to that proof. I/O queues are
+  separate TCP connections that carry no proof at all (§9.9). Without
+  TLS, someone on the path can read all data, and could inject or
+  change commands.
+- **DH stops offline guessing from a recording, not from a fake
+  target.** A fake target picks its own y, so it knows Ks. The host
+  sends R1 before it can check R2, so the fake target can then test
+  guesses of the secret offline. A long random secret (`nvme
+  gen-dhchap-key`) makes that useless.
+- **No key here is a cipher key.** Neither the secret nor Ks encrypts
+  anything. With `--concat`, TLS derives its own traffic keys from the
+  PSK, which comes from Ks.
+- **For privacy and integrity, use TLS (§10).** In Linux only NVMe/TCP
+  has TLS. NVMe/RDMA and NVMe/FC have no encryption in the NVMe layer.
+  Some FC HBAs can encrypt below it (for example qla2xxx with EDIF).
+
 ### 9.3 Setting it up
 
 Target side (configfs):
@@ -1024,7 +1105,9 @@ Three things to keep in mind:
 
 - **Offline guessing.** A secret made by `nvme gen-dhchap-key` is 32–64
   random bytes, so guessing it is hopeless anyway. DH is a safety net for
-  secrets made some other way, for example from a password.
+  secrets made some other way, for example from a password. It only
+  protects against a recording: a fake target still gets R1 and can
+  guess offline (§9.2).
 - **DH alone proves nothing.** An attacker in the middle could run DH
   with each side. It still cannot compute R1 without the secret. The
   HMAC proves identity. DH only keeps Ks private.
