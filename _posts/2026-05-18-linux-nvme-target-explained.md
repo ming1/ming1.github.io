@@ -821,7 +821,7 @@ NQN) are in §2.
 The host and the target run the same crypto code from `common/`. Only
 the message handling is different on each side.
 
-#### Is the AUTH traffic encrypted?
+#### 9.2.1 Is the AUTH traffic encrypted?
 
 No. DH-HMAC-CHAP encrypts nothing. The secrets and Ks are only used as
 **HMAC keys**, to prove "I know the secret". The AUTH messages travel in
@@ -1107,7 +1107,7 @@ Three things to keep in mind:
   random bytes, so guessing it is hopeless anyway. DH is a safety net for
   secrets made some other way, for example from a password. It only
   protects against a recording: a fake target still gets R1 and can
-  guess offline (§9.2).
+  guess offline (§9.2.1).
 - **DH alone proves nothing.** An attacker in the middle could run DH
   with each side. It still cannot compute R1 without the secret. The
   HMAC proves identity. DH only keeps Ks private.
