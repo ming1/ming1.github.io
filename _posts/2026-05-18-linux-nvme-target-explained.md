@@ -902,6 +902,59 @@ What this means (my reading, not stated in the code):
   has TLS. NVMe/RDMA and NVMe/FC have no encryption in the NVMe layer.
   Some FC HBAs can encrypt below it (for example qla2xxx with EDIF).
 
+#### 9.2.2 The math: how both sides get the same g^xy
+
+The DH step (§9.6) ends with host and target holding the same secret
+number, `g^xy mod p`, without ever sending it. This needs only a little
+background.
+
+| Idea | Meaning |
+|------|---------|
+| `a mod p` | The remainder after dividing `a` by `p`. Numbers "wrap around" at `p`, like hours on a clock. |
+| `g^x mod p` | Multiply `g` by itself `x` times, taking `mod p` as you go. Fast even for huge numbers: about one multiplication per bit of `x` (`mpi_powm()`). |
+| Power rule | `(g^a)^b = g^(a·b)`, and this still holds mod `p` |
+| The one-way part | Going back, finding `x` from `g^x mod p`, is the **discrete logarithm problem**. Nobody knows a fast way to solve it for a 2048-bit or larger prime. |
+
+Each side keeps its private key and sends only its public value. Then
+each side raises the *other* side's public value to its *own* private
+key:
+
+```
+ Host knows:   x  (own, secret)  and  g^y mod p  (from CHALLENGE)
+ Target knows: y  (own, secret)  and  g^x mod p  (from REPLY)
+
+ Host:    (g^y)^x mod p = g^(y·x) mod p ──┐
+                                          ├── same number, because y·x = x·y
+ Target:  (g^x)^y mod p = g^(x·y) mod p ──┘
+```
+
+Each side just finishes the other side's half-done exponentiation. A
+small example with `p = 23` and `g = 2`:
+
+| | Host | Target |
+|---|---|---|
+| Private key | x = 6 | y = 15 |
+| Public value, sent | 2^6 mod 23 = **18** | 2^15 mod 23 = **16** |
+| Computes | 16^6 mod 23 = **4** | 18^15 mod 23 = **4** |
+
+Someone watching sees 18 and 16. To get 4, they need x or y, so they
+must solve `2^x mod 23 = 18`. That is easy for 23 (try the few possible
+values), but hopeless for a 2048-bit `p`.
+
+In the kernel, both steps are the same function. `crypto/dh.c` points
+both `generate_public_key` and `compute_shared_secret` at
+`dh_compute_value()`, which computes `base^private mod p`. Only the base
+changes:
+
+| NVMe call | Base | Result |
+|-----------|------|--------|
+| `nvme_auth_gen_pubkey()` | `g` (no input buffer) | `g^x mod p`, the public value |
+| `nvme_auth_gen_session_key()` | the peer's public value | `g^xy mod p`, then hashed into Ks |
+
+Both sides write `g^xy mod p` as a fixed-length buffer the size of `p`,
+padded with leading zeros, before hashing it. So both hash exactly the
+same bytes, and Ks matches.
+
 ### 9.3 Setting it up
 
 Target side (configfs):
