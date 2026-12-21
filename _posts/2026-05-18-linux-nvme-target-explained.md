@@ -1169,7 +1169,7 @@ to a user-space daemon, `tlshd`, and gets it back with kTLS switched on.
 |-------|-------|-----|
 | nvmet-tcp | [`target/tcp.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/tcp.c) | Picks TLS or plain for each connection, starts the handshake, checks TLS record types |
 | configfs | [`target/configfs.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/target/configfs.c) | `addr_tsas` and `addr_treq` for each port |
-| `.nvme` keyring | [`common/keyring.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/keyring.c) | Holds the PSKs. The target always uses this keyring. |
+| `.nvme` keyring | [`common/keyring.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/keyring.c) | Holds the PSKs. The target always uses this keyring (§10.7). |
 | net/handshake | [`net/handshake/`](https://elixir.bootlin.com/linux/latest/source/net/handshake) | Passes the socket to user space and back |
 | `tlshd` | [ktls-utils](https://github.com/oracle/ktls-utils) | Runs the handshake. Picks the PSK by the name the host sends. |
 | kTLS | [`net/tls/`](https://elixir.bootlin.com/linux/latest/source/net/tls) | Encrypts and decrypts every record after the handshake |
@@ -1296,7 +1296,85 @@ takes the first one it finds in this order:
 choice of its own. It uses whatever name the host sent, if `.nvme` has
 it.
 
-### 10.7 TLS with or without DH-HMAC-CHAP
+### 10.7 The `.nvme` keyring: where PSKs live
+
+A **keyring** is a container in the kernel's key service
+(`security/keys/`), the same service the `keyctl` tool talks to. When
+`nvme-keyring.ko` loads, `nvme_keyring_init()` creates a keyring named
+`.nvme`. Every NVMe TLS PSK lives there.
+
+#### Why a keyring?
+
+A PSK has users on both sides of the kernel / user-space line, and some
+PSKs are made by the kernel itself:
+
+```
+          user space                                    kernel
+ ──────────────────────────────────    ─────────────────────────────────────
+ nvme gen-tls-key / check-tls-key        DH-HMAC-CHAP with --concat (§9.9)
+   --insert: add a retained PSK ───┐  ┌── adds a generated PSK
+                                   ▼  ▼
+                          ┌──────────────────────┐
+                          │     .nvme keyring    │   (kernel memory)
+                          │  psk "NVMe1R01 …"    │
+                          │  psk "NVMe1G02 …"    │
+                          └──────────────────────┘
+                                   ▲  ▲
+ tlshd: reads the PSK  ────────────┘  └── nvme-tcp / nvmet-tcp: send the
+   for the handshake                       keyring's serial number to tlshd,
+                                           then check the agreed PSK is
+                                           still valid
+```
+
+So the keyring is the one place that the kernel, `tlshd` and the admin
+tools can all reach. The handshake request never carries key bytes,
+only serial numbers:
+
+| Handshake request field | Host (`tls_client_hello_psk()`) | Target (`tls_server_hello_psk()`) |
+|---|---|---|
+| `ta_keyring` | `.nvme`, or the keyring given at connect time | Always `.nvme` |
+| `ta_my_peerids[0]` | The PSK to offer, picked as in §10.6 | Not set. `tlshd` looks up the name the host sends. |
+
+The keyring also brings key management for free. The features below are
+in the code. Which need each one meets is my own reading.
+
+| Need | Keyring feature | How NVMe uses it |
+|------|-----------------|------------------|
+| Keep secrets off disk | Keys live in kernel memory | `--insert` puts the PSK there |
+| Old keys must stop working | Expiry timeout | A generated PSK expires after 1 hour ("as suggested in TP8018", `nvme_tls_psk_refresh()`) |
+| Withdraw a key right now | Revoke | The host revokes its generated PSK when a new one replaces it, and on reset or error recovery with `--concat` (`nvme_auth_revoke_tls_key()`) |
+| Never use a dead key | Revoked / invalidated flags | `nvme_tls_key_lookup()` treats such a key as missing, so the connection is dropped |
+| Keep containers apart | Per-network-namespace key type | The `psk` key type sets `KEY_TYPE_NET_DOMAIN` |
+| Only root may touch PSKs | Owner and permissions | The keyring belongs to root. Other users cannot even see it. |
+
+#### What it is
+
+| Property | Value |
+|----------|-------|
+| Name | `.nvme` |
+| Created / removed | When `nvme-keyring.ko` loads. Unloading it revokes the keyring. |
+| Kconfig | `CONFIG_NVME_KEYRING` (selects `KEYS`). Selected by `NVME_TARGET_TCP_TLS`, `NVME_TCP_TLS` and `NVME_HOST_AUTH`. |
+| Owner | root |
+| Linked into | Nothing. It is not part of any user or session keyring. Tools find it by name. |
+| Key type it holds | `psk`, registered by the same module. A key's description is its PSK name (§10.6). |
+| Where the code is | [`common/keyring.c`](https://elixir.bootlin.com/linux/latest/source/drivers/nvme/common/keyring.c), about 290 lines |
+
+#### Host and target use it differently
+
+| | Host | Target |
+|---|---|---|
+| Which keyring | `.nvme` by default. The `keyring=` connect option picks another one. | Always `.nvme`, looked up when the port is created |
+| `.nvme` lookup fails | — | TLS is switched off for the port: "NVMe keyring not available, disabling TLS" |
+| Who chooses the PSK | The host (§10.6) | Nobody. `tlshd` uses the name the host sent. |
+| Generated PSKs (§9.9) | Revoked when replaced, and on reset or error recovery | Never revoked by nvmet. Each one stays until its 1-hour timeout. |
+
+The last row comes from the code: nothing under `drivers/nvme/target/`
+calls `key_revoke()`. Every new PSK has a new digest, so it gets a new
+name and a new key. On a busy target, `grep psk /proc/keys` (as root)
+can therefore show several generated PSKs for the same host. The old
+ones are unused and go away when they expire.
+
+### 10.8 TLS with or without DH-HMAC-CHAP
 
 | Setup | Admin queue | I/O queues | PSK |
 |-------|-------------|------------|-----|
@@ -1304,7 +1382,7 @@ it.
 | DH-HMAC-CHAP only (§9) | DH-HMAC-CHAP, not encrypted | Plain TCP | — |
 | Secure concatenation (§9.9) | DH-HMAC-CHAP on plain TCP, then reconnect with TLS | TLS | Generated |
 
-### 10.8 Checking and debugging
+### 10.9 Checking and debugging
 
 | Question | Where to look |
 |----------|---------------|
